@@ -105,6 +105,7 @@ impl TestServer {
         let mut receiver = self.socket(&guest).await;
         assert_eq!(event(&mut sender).await["type"], "peer-connected");
         assert_eq!(event(&mut receiver).await["type"], "peer-connected");
+        hello(&mut sender, &mut receiver).await;
         (sender, receiver, owner["code"].as_str().unwrap().to_owned())
     }
 }
@@ -126,6 +127,13 @@ async fn send(socket: &mut Socket, value: Value) {
         .send(Message::Text(value.to_string().into()))
         .await
         .unwrap();
+}
+
+async fn hello(sender: &mut Socket, receiver: &mut Socket) {
+    send(sender, json!({"type":"signal","data":{"kind":"hello"}})).await;
+    assert_eq!(event(receiver).await["data"]["kind"], "hello");
+    send(receiver, json!({"type":"signal","data":{"kind":"hello"}})).await;
+    assert_eq!(event(sender).await["data"]["kind"], "hello");
 }
 
 fn binary(kind: u8, counter: u32, size: usize) -> Vec<u8> {
@@ -270,6 +278,77 @@ async fn oversize_manifest_is_rejected_and_leave_notifies_peer() {
     assert_eq!(event(&mut sender).await["error"], "FILE_TOO_LARGE");
     assert_eq!(event(&mut receiver).await["type"], "peer-left");
     let (mut sender, mut receiver, _) = server.pair().await;
+    send(&mut sender, json!({"type":"leave"})).await;
+    assert_eq!(event(&mut receiver).await["type"], "peer-left");
+}
+
+#[tokio::test]
+async fn page_refresh_keeps_room_and_same_credential_can_reconnect() {
+    let server = TestServer::new().await;
+    let owner = server.create().await;
+    let guest = server.join(owner["code"].as_str().unwrap()).await;
+    let mut sender = server.socket(&owner).await;
+    let mut receiver = server.socket(&guest).await;
+    assert_eq!(event(&mut sender).await["type"], "peer-connected");
+    assert_eq!(event(&mut receiver).await["type"], "peer-connected");
+    hello(&mut sender, &mut receiver).await;
+    sender
+        .send(Message::Binary(binary(0, 50, 1).into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        receiver.next().await.unwrap().unwrap(),
+        Message::Binary(_)
+    ));
+    sender.close(None).await.unwrap();
+    assert_eq!(event(&mut receiver).await["type"], "peer-disconnected");
+    // 原接收身份保留，不可借刷新向房间再加入第三人。
+    assert_eq!(
+        server
+            .post("/api/rooms/join", json!({"code":owner["code"]}))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    send(&mut receiver, json!({"type":"ping"})).await;
+    assert_eq!(event(&mut receiver).await["type"], "pong");
+    let mut resumed = server.socket(&owner).await;
+    assert_eq!(event(&mut resumed).await["type"], "peer-connected");
+    assert_eq!(event(&mut receiver).await["type"], "peer-connected");
+    hello(&mut resumed, &mut receiver).await;
+    resumed
+        .send(Message::Binary(binary(0, 1, 1).into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        receiver.next().await.unwrap().unwrap(),
+        Message::Binary(_)
+    ));
+    send(&mut resumed, json!({"type":"leave"})).await;
+    assert_eq!(event(&mut receiver).await["type"], "peer-left");
+    assert_eq!(
+        server
+            .post("/api/rooms/join", json!({"code":owner["code"]}))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn waiting_sender_refresh_does_not_need_a_new_room_code() {
+    let server = TestServer::new().await;
+    let owner = server.create().await;
+    let mut sender = server.socket(&owner).await;
+    sender.close(None).await.unwrap();
+    // 读取关闭回执，确保服务器已完成 detach，避免把同角色活连接策略当作失败。
+    let _ = sender.next().await;
+    let mut sender = server.socket(&owner).await;
+    let guest = server.join(owner["code"].as_str().unwrap()).await;
+    let mut receiver = server.socket(&guest).await;
+    assert_eq!(event(&mut sender).await["type"], "peer-connected");
+    assert_eq!(event(&mut receiver).await["type"], "peer-connected");
+    hello(&mut sender, &mut receiver).await;
     send(&mut sender, json!({"type":"leave"})).await;
     assert_eq!(event(&mut receiver).await["type"], "peer-left");
 }

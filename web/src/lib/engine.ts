@@ -1,17 +1,19 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { SessionCipher } from './crypto';
 import { CHUNK_SIZE, decoder, encoder, formatBytes, hex, id, MAX_FILES, MAX_FILE_SIZE, safeName, validFiles, type FileInfo, type Lease, type Role } from './protocol';
-import { cleanExpiredFiles, openSink, type ReceiveSink } from './sink';
+import { cleanExpiredFiles, openSink, restoreStoredFile, type ReceiveSink } from './sink';
+import { forgetRoom, readRoom, writeRoom, type SavedRoom } from './session';
 export { formatBytes };
 
 export interface TransferFile extends FileInfo {
   progress: number;
-  status: 'pending' | 'sending' | 'receiving' | 'received' | 'download-requested' | 'failed' | 'cancelled' | 'rejected';
+  status: 'pending' | 'sending' | 'receiving' | 'received' | 'download-requested' | 'failed' | 'cancelled' | 'rejected' | 'reselect';
   downloadUrl?: string;
   error?: string;
+  recoverable?: boolean;
 }
 export interface TransferView {
-  phase: 'idle' | 'creating' | 'joining' | 'waiting' | 'connecting' | 'verifying' | 'ready' | 'transferring' | 'closed' | 'error';
+  phase: 'idle' | 'creating' | 'joining' | 'restoring' | 'reconnecting' | 'waiting' | 'connecting' | 'verifying' | 'ready' | 'transferring' | 'closed' | 'error';
   role: Role | null;
   code: string;
   expiresAt: number;
@@ -74,20 +76,78 @@ export class TransferEngine {
   private batch = '';
   private retired = new Set<string>();
   private resources = new Map<string, () => Promise<void>>();
+  private storageKeys = new Map<string, string>();
   private config = { stunUrls: [] as string[] };
+  private lease: Lease | null = null;
+  private paired = false;
+  private dialing = false;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectUntil = 0;
+  private authRetryUntil = 0;
+  private retryCount = 0;
+  private restoration: Promise<void> = Promise.resolve();
+  private restoringFiles = false;
+  private pendingRestore: SavedRoom | null = null;
 
-  constructor() { void cleanExpiredFiles(); }
+  constructor() {
+    void cleanExpiredFiles();
+    const saved = readRoom();
+    if (!saved) return;
+    this.lease = saved.lease;
+    this.paired = saved.paired ?? saved.lease.role === 'receiver';
+    this.view = { ...initial(), role: saved.lease.role, code: saved.lease.code, expiresAt: saved.lease.expiresAt, phase: saved.closed ? 'closed' : 'restoring' };
+    this.restoringFiles = true;
+    if (saved.closed) this.restoration = this.restoreFiles(saved);
+    else {
+      // 复制标签页会克隆 sessionStorage；先认领身份，才能获得可删除的接收文件句柄。
+      this.pendingRestore = saved;
+      if (saved.lease.role === 'sender') this.view.files = saved.files.map(file => ({ ...file, status: 'reselect', progress: 0 }));
+      queueMicrotask(() => { void this.retryConnection(); });
+    }
+  }
 
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   getSnapshot = () => this.view;
-  private update(patch: Partial<TransferView>) {
+  private update(patch: Partial<TransferView>, persist = true) {
     this.view = { ...this.view, ...patch };
+    if (persist) this.saveRoom();
     for (const listener of this.listeners) listener();
     this.wake();
   }
   private wake() { for (const waiter of [...this.waiters]) waiter(); }
   private file(fileId: string, patch: Partial<TransferFile>) {
-    this.update({ files: this.view.files.map(file => file.id === fileId ? { ...file, ...patch } : file) });
+    this.update({ files: this.view.files.map(file => file.id === fileId ? { ...file, ...patch } : file) }, Object.keys(patch).some(key => key !== 'progress'));
+  }
+  private saveRoom() {
+    if (!this.lease || this.restoringFiles) return;
+    writeRoom({ version: 1, lease: this.lease, paired: this.paired, closed: this.view.phase === 'closed', savedAt: Date.now(), interrupted: this.view.phase === 'transferring' || this.view.incoming,
+      files: this.view.files.map(file => ({ id: file.id, name: file.name, size: file.size,
+        status: this.view.role === 'sender' ? 'pending' : (file.downloadUrl ? (file.status === 'download-requested' ? 'download-requested' : 'received') : 'failed'),
+        ...(this.storageKeys.has(file.id) ? { storageKey: this.storageKeys.get(file.id) } : {}),
+      })),
+    });
+  }
+  private sourceNotice() { return this.view.files.some(file => file.status === 'reselect') ? '房间已恢复，请重新选择要发送的文件。' : null; }
+  private async restoreFiles(saved: SavedRoom) {
+    const generation = this.generation;
+    const files: TransferFile[] = [];
+    for (const file of saved.files) {
+      if (saved.lease.role === 'sender') { files.push({ ...file, progress: 0, status: 'reselect' }); continue; }
+      if (file.storageKey && ['received', 'download-requested'].includes(file.status)) {
+        try {
+          const stored = await restoreStoredFile(file, file.storageKey);
+          if (generation !== this.generation) { await stored.dispose(); continue; }
+          this.resources.set(file.id, stored.dispose);
+          this.storageKeys.set(file.id, file.storageKey);
+          files.push({ ...file, progress: file.size, status: 'received', downloadUrl: stored.url, recoverable: true });
+          continue;
+        } catch { /* 缓存缺失或存储不可用时如实要求重传，不伪造可保存入口。 */ }
+      }
+      files.push({ ...file, progress: 0, status: 'failed', error: '此文件未保留完整接收副本，请让对方重新发送。' });
+    }
+    this.restoringFiles = false;
+    if (generation !== this.generation) return;
+    this.update({ files, notice: saved.closed ? (files.some(file => file.downloadUrl) ? '房间已结束，已接收文件仍可保存。' : null) : saved.lease.role === 'sender' && files.length ? '房间已恢复，请重新选择要发送的文件。' : saved.interrupted ? '刷新前的传输已中断，未完成文件需要重新发送。' : null });
   }
   clearError = () => { this.update({ error: null, notice: null }); };
 
@@ -118,7 +178,12 @@ export class TransferEngine {
     await this.open('receiver', cleaned);
   };
   private async open(role: Role, code = '') {
-    if (['creating', 'joining', 'transferring'].includes(this.view.phase)) return;
+    if (['creating', 'joining', 'restoring', 'transferring'].includes(this.view.phase)) return;
+    this.lease = null;
+    this.paired = false;
+    this.pendingRestore = null;
+    this.restoringFiles = false;
+    forgetRoom();
     this.disconnect(true);
     const generation = this.generation;
     this.update({ ...initial(), phase: role === 'sender' ? 'creating' : 'joining', role, files: role === 'sender' ? this.selectedRows() : [] });
@@ -128,29 +193,90 @@ export class TransferEngine {
       this.config = await configResponse.json();
       const lease = await this.request(role === 'sender' ? '/api/rooms' : '/api/rooms/join', role === 'sender' ? {} : { code });
       if (generation !== this.generation) return;
-      this.cipher = new SessionCipher();
-      await this.cipher.initialize();
-      if (generation !== this.generation) return;
+      this.lease = lease;
+      this.reconnectUntil = Date.now() + 120_000;
+      this.authRetryUntil = Date.now() + 5000;
       this.update({ code: lease.code, expiresAt: lease.expiresAt, phase: role === 'sender' ? 'waiting' : 'connecting', mode: 'connecting' });
-      const url = new URL('/api/socket', location.href);
-      url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const socket = new WebSocket(url);
-      socket.binaryType = 'arraybuffer';
-      this.socket = socket;
-      socket.onopen = () => { if (generation === this.generation) this.json({ type: 'authenticate', code: lease.code, role: lease.role, token: lease.token }); };
-      socket.onmessage = event => {
-        this.input = this.input.then(async () => { if (generation === this.generation) await this.receive(event.data); }).catch(error => { if (generation === this.generation) this.fail(error); });
-      };
-      socket.onerror = () => { if (generation === this.generation) this.fail(new Error('PEER_UNAVAILABLE')); };
-      socket.onclose = () => {
-        if (generation === this.generation && !['idle', 'closed', 'error'].includes(this.view.phase)) {
-          this.endRemote('连接已断开，请重新创建或加入房间。');
-        }
-      };
-      this.heartbeat = setInterval(() => {
-        if (socket.readyState === WebSocket.OPEN) this.json({ type: 'ping' });
-      }, 15_000);
-    } catch (error) { if (generation === this.generation) { this.disconnect(false); this.update({ phase: 'error', role: null, code: '', error: message(error) }); } }
+      await this.attachSocket(lease, generation);
+    } catch (error) {
+      if (generation !== this.generation) return;
+      if (this.lease) this.suspendConnection('连接暂时中断，正在恢复原房间。');
+      else { this.disconnect(false); this.update({ phase: 'error', role: null, code: '', error: message(error) }); }
+    }
+  }
+  private async attachSocket(lease: Lease, generation: number) {
+    this.dialing = true;
+    const cipher = new SessionCipher();
+    this.cipher = cipher;
+    await cipher.initialize();
+    if (generation !== this.generation || cipher !== this.cipher) { cipher.destroy(); return; }
+    const url = new URL('/api/socket', location.href);
+    url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const socket = new WebSocket(url);
+    socket.binaryType = 'arraybuffer';
+    this.socket = socket;
+    socket.onopen = () => { if (generation === this.generation) this.json({ type: 'authenticate', code: lease.code, role: lease.role, token: lease.token }); };
+    socket.onmessage = event => {
+      this.input = this.input.then(async () => { if (generation === this.generation) await this.receive(event.data); }).catch(error => { if (generation === this.generation) this.fail(error); });
+    };
+    socket.onerror = () => { /* close 事件统一触发有上限的重连，不把临时离线当作结束房间。 */ };
+    socket.onclose = () => {
+      if (generation === this.generation && !['idle', 'closed'].includes(this.view.phase)) this.suspendConnection('连接暂时中断，正在恢复原房间。');
+    };
+    this.heartbeat = setInterval(() => {
+      if (socket.readyState === WebSocket.OPEN && this.socket === socket) this.json({ type: 'ping' });
+    }, 15_000);
+  }
+  retryConnection = async () => {
+    await this.restoration;
+    if (!this.lease || this.dialing || this.view.phase === 'closed') return;
+    if (this.socket?.readyState === WebSocket.OPEN) {
+      this.json({ type: 'ping' });
+      this.update({ notice: '本页连接正常，正在等待对方重新连接。' });
+      return;
+    }
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+    if (!this.reconnectUntil) { this.reconnectUntil = Date.now() + 120_000; this.authRetryUntil = Date.now() + 5000; }
+    if (Date.now() >= this.reconnectUntil) { this.endRemote('重连已超时，房间可能已经结束，请重新开始。'); return; }
+    this.dialing = true;
+    const generation = this.generation;
+    this.update({ phase: 'restoring', error: null, incoming: false });
+    try {
+      const response = await fetch('/api/config', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+      if (!response.ok) throw new Error('SERVER_BUSY');
+      const config = await response.json();
+      if (generation !== this.generation || !this.lease) return;
+      this.config = config;
+      await this.attachSocket(this.lease, generation);
+    } catch { if (generation === this.generation) this.suspendConnection('连接暂时中断，正在恢复原房间。'); }
+  };
+  private suspendConnection(notice: string) {
+    if (!this.lease || this.view.phase === 'closed') return;
+    this.stopTransfer(notice, this.view.phase === 'transferring');
+    this.disconnect(false);
+    this.update({ phase: 'reconnecting', incoming: false, verification: '', verified: false, peerVerified: false, mode: null, notice, error: null });
+    if (!this.reconnectUntil) { this.reconnectUntil = Date.now() + 120_000; this.authRetryUntil = Date.now() + 5000; }
+    if (Date.now() >= this.reconnectUntil) { this.endRemote('重连已超时，房间可能已经结束，请重新开始。'); return; }
+    const delay = Math.min(400 * 2 ** this.retryCount++, 5000);
+    this.reconnectTimer = setTimeout(() => { this.reconnectTimer = null; void this.retryConnection(); }, delay);
+  }
+  private resetPeer(notice: string | null) {
+    if (this.view.phase === 'transferring' || this.view.incoming) this.stopTransfer('对方刷新或断线，未完成文件需要重新发送。', true);
+    else this.operation++;
+    this.clearPeerTransport();
+    this.update({ phase: 'reconnecting', incoming: false, verification: '', verified: false, peerVerified: false, mode: null, notice });
+  }
+  private async connectPeer() {
+    const resumed = this.paired;
+    this.resetPeer(resumed ? (this.sourceNotice() ?? '连接已恢复，请重新核对两端校验码。') : null);
+    this.paired = true;
+    const generation = this.generation;
+    const cipher = new SessionCipher();
+    this.cipher = cipher;
+    await cipher.initialize();
+    if (generation !== this.generation || cipher !== this.cipher) { cipher.destroy(); return; }
+    this.update({ phase: 'connecting', mode: 'connecting' });
+    this.json({ type: 'signal', data: { kind: 'hello', publicKey: cipher.publicKey } });
   }
   private selectedRows(): TransferFile[] {
     return [...this.selected].map(([fileId, file]) => ({ id: fileId, name: safeName(file.name), size: file.size, progress: 0, status: 'pending' }));
@@ -163,12 +289,23 @@ export class TransferEngine {
     if (typeof data !== 'string') { await this.packet(new Uint8Array(data)); return; }
     const value = JSON.parse(data);
     switch (value.type) {
-      case 'ready': break;
+      case 'ready': {
+        const generation = this.generation;
+        this.dialing = false; this.retryCount = 0; this.reconnectUntil = 0; this.authRetryUntil = 0;
+        if (this.pendingRestore) {
+          const saved = this.pendingRestore;
+          this.pendingRestore = null;
+          await this.restoreFiles(saved);
+        }
+        if (generation !== this.generation) return;
+        this.update({ phase: this.paired || this.view.role === 'receiver' ? 'reconnecting' : 'waiting', notice: this.sourceNotice() ?? this.view.notice, error: null });
+        break;
+      }
       case 'pong': break;
       case 'peer-connected':
-        this.update({ phase: 'connecting' });
-        this.json({ type: 'signal', data: { kind: 'hello', publicKey: this.cipher?.publicKey } });
+        await this.connectPeer();
         break;
+      case 'peer-disconnected': this.resetPeer('对方连接暂时中断，正在等待重新连接。'); break;
       case 'signal': await this.signal(value.data); break;
       case 'manifest':
         if (this.view.role !== 'receiver' || !Array.isArray(value.files) || value.files.length > MAX_FILES || value.files.some((file: {id: string; size: number}) => !/^[a-f0-9]{32}$/.test(file.id) || !Number.isSafeInteger(file.size) || file.size < 0 || file.size > MAX_FILE_SIZE)) throw new Error('INVALID_REQUEST');
@@ -177,7 +314,25 @@ export class TransferEngine {
         break;
       case 'manifest-ready': this.manifestReady = true; this.wake(); break;
       case 'peer-left': this.endRemote('对方已离开房间。'); break;
-      case 'error': this.fail(new Error(value.error)); break;
+      case 'error': {
+        const generation = this.generation;
+        if (value.error === 'UNAUTHORIZED' && Date.now() < this.authRetryUntil) this.suspendConnection('正在等待原连接释放，恢复当前房间。');
+        else if (['UNAUTHORIZED', 'ROOM_NOT_FOUND', 'ROOM_EXPIRED', 'FORBIDDEN'].includes(value.error)) {
+          if (this.pendingRestore) {
+            const saved = this.pendingRestore;
+            this.pendingRestore = null;
+            if (value.error === 'UNAUTHORIZED' || value.error === 'FORBIDDEN') {
+              this.restoringFiles = false;
+              this.lease = null;
+              forgetRoom();
+            } else await this.restoreFiles(saved);
+          }
+          if (generation !== this.generation) return;
+          this.endRemote(value.error === 'UNAUTHORIZED' ? '此房间身份正在其他标签页使用，或已失效，请重新开始。' : message(new Error(value.error)));
+        }
+        else this.fail(new Error(value.error));
+        break;
+      }
       default: throw new Error('INVALID_REQUEST');
     }
   }
@@ -255,33 +410,41 @@ export class TransferEngine {
     channel.onerror = () => { if (channel === this.channel && generation === this.generation && this.view.mode === 'direct') this.cancelWithNotice('直连已中断，请重新发送。'); };
   }
   private async chooseMode(mode: 'direct' | 'relay') {
+    const generation = this.generation;
+    const cipher = this.cipher;
     try {
       this.update({ mode });
       await this.control({ type: 'mode', mode });
+      if (generation !== this.generation || cipher !== this.cipher) return;
       if (mode === 'relay') { this.channel?.close(); this.pc?.close(); this.channel = null; this.pc = null; }
       this.refreshReady();
-    } catch (error) { if (this.socket) this.fail(error); }
+    } catch (error) { if (this.socket && generation === this.generation && cipher === this.cipher) this.fail(error); }
   }
   private refreshReady() {
-    if (this.view.verified && this.view.peerVerified && ['direct', 'relay'].includes(this.view.mode ?? '') && this.view.phase !== 'transferring') this.update({ phase: 'ready' });
+    if (this.view.verified && this.view.peerVerified && ['direct', 'relay'].includes(this.view.mode ?? '') && this.view.phase !== 'transferring') {
+      const obsolete = ['连接已恢复，请重新核对两端校验码。', '对方连接暂时中断，正在等待重新连接。', '本页连接正常，正在等待对方重新连接。'];
+      this.update({ phase: 'ready', notice: this.sourceNotice() ?? (obsolete.includes(this.view.notice ?? '') ? null : this.view.notice) });
+    }
   }
   confirmVerification = () => {
     if (!this.view.verification || this.view.verified) return;
     this.update({ verified: true });
-    void this.control({ type: 'verified' }).then(() => this.refreshReady()).catch(error => this.fail(error));
+    const cipher = this.cipher;
+    void this.control({ type: 'verified' }).then(() => { if (cipher === this.cipher) this.refreshReady(); }).catch(error => { if (cipher === this.cipher) this.fail(error); });
   };
   private frame(kind: 0 | 1, fileId: string, data: Uint8Array<ArrayBuffer>, direct = false): Promise<void> {
     const generation = this.generation;
+    const cipher = this.cipher;
     const send = this.output.then(async () => {
-      if (!this.cipher || generation !== this.generation) throw new Error('STOPPED');
-      const packet = await this.cipher.encrypt(kind, fileId, data);
-      if (generation !== this.generation) throw new Error('STOPPED');
+      if (!cipher || generation !== this.generation || cipher !== this.cipher) throw new Error('STOPPED');
+      const packet = await cipher.encrypt(kind, fileId, data);
+      if (generation !== this.generation || cipher !== this.cipher) throw new Error('STOPPED');
       if (direct) {
         const channel = this.channel;
         if (!channel || channel.readyState !== 'open') throw new Error('PEER_UNAVAILABLE');
         while (channel.bufferedAmount > 262_144) {
           await new Promise(resolve => setTimeout(resolve, 10));
-          if (generation !== this.generation || channel.readyState !== 'open') throw new Error('STOPPED');
+          if (generation !== this.generation || cipher !== this.cipher || channel.readyState !== 'open') throw new Error('STOPPED');
         }
         channel.send(packet);
       } else {
@@ -289,7 +452,7 @@ export class TransferEngine {
         if (!socket || socket.readyState !== WebSocket.OPEN) throw new Error('PEER_UNAVAILABLE');
         while (socket.bufferedAmount > 262_144) {
           await new Promise(resolve => setTimeout(resolve, 10));
-          if (generation !== this.generation || socket.readyState !== WebSocket.OPEN) throw new Error('STOPPED');
+          if (generation !== this.generation || cipher !== this.cipher || socket.readyState !== WebSocket.OPEN) throw new Error('STOPPED');
         }
         socket.send(packet);
       }
@@ -306,8 +469,11 @@ export class TransferEngine {
     if (!this.cipher) return;
     const generation = this.generation;
     const operation = this.operation;
-    const decoded = await this.cipher.decrypt(bytes);
-    if (generation !== this.generation) return;
+    const cipher = this.cipher;
+    let decoded: Awaited<ReturnType<SessionCipher['decrypt']>>;
+    try { decoded = await cipher.decrypt(bytes); }
+    catch (error) { if (cipher !== this.cipher || generation !== this.generation) return; throw error; }
+    if (generation !== this.generation || cipher !== this.cipher) return;
     if (!decoded) return;
     if (decoded.kind === 0) { await this.handleControl(JSON.parse(decoder.decode(decoded.data))); return; }
     if (this.discarding || operation !== this.operation || this.retired.has(decoded.id)) return;
@@ -392,8 +558,9 @@ export class TransferEngine {
         catch (error) { if (generation !== this.generation || operation !== this.operation || this.active !== active) return; throw error; }
         if (generation !== this.generation || operation !== this.operation || this.active !== active) { await stored.dispose(); return; }
         this.resources.set(active.info.id, stored.dispose);
+        if (stored.storageKey) this.storageKeys.set(active.info.id, stored.storageKey);
         this.active = null;
-        this.file(active.info.id, { status: 'received', progress: active.info.size, downloadUrl: stored.url });
+        this.file(active.info.id, { status: 'received', progress: active.info.size, downloadUrl: stored.url, recoverable: Boolean(stored.storageKey) });
         await this.control({ type: 'complete', id: active.info.id });
         if (this.view.files.every(file => file.status === 'received' || file.status === 'download-requested')) this.update({ phase: 'ready', notice: '文件已接收，请保存到设备。' });
         break;
@@ -512,16 +679,12 @@ export class TransferEngine {
   private async cleanResources() {
     const tasks = [...this.resources.values()];
     this.resources.clear();
+    this.storageKeys.clear();
     await Promise.all(tasks.map(clean => clean().catch(() => {})));
   }
-  private disconnect(release: boolean) {
-    this.generation++;
-    this.operation++;
-    if (this.heartbeat) clearInterval(this.heartbeat);
-    this.heartbeat = null;
+  private clearPeerTransport() {
     for (const timer of this.timers) clearTimeout(timer);
     this.timers = [];
-    this.socket?.close(); this.socket = null;
     const channel = this.channel; this.channel = null;
     this.pc?.close(); this.pc = null;
     if (channel) { channel.onclose = null; channel.onmessage = null; channel.onopen = null; channel.onerror = null; channel.close(); }
@@ -529,14 +692,32 @@ export class TransferEngine {
     this.candidates = [];
     this.discarding = false; this.batch = ''; this.retired.clear();
     if (this.active) { void this.active.sink.abort(); this.active = null; }
-    this.input = Promise.resolve(); this.output = Promise.resolve();
+    this.output = Promise.resolve();
+  }
+  private disconnect(release: boolean) {
+    this.generation++;
+    this.operation++;
+    this.dialing = false;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    if (this.heartbeat) clearInterval(this.heartbeat);
+    this.heartbeat = null;
+    this.socket?.close(); this.socket = null;
+    this.clearPeerTransport();
+    this.input = Promise.resolve();
     if (release) void this.cleanResources();
     this.wake();
   }
   leave = () => {
     if (this.socket?.readyState === WebSocket.OPEN) this.json({ type: 'leave' });
+    this.lease = null;
+    this.paired = false;
+    this.pendingRestore = null;
+    this.restoringFiles = false;
+    this.reconnectUntil = 0;
+    forgetRoom();
     this.disconnect(true);
     this.update({ ...initial(), files: this.selectedRows() });
   };
-  dispose = () => { this.disconnect(true); };
+  dispose = () => { this.disconnect(false); };
 }

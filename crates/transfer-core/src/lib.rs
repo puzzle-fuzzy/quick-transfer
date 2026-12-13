@@ -117,6 +117,7 @@ pub enum ClientEvent {
 pub enum ServerEvent {
     Ready { code: String, role: Role },
     PeerConnected,
+    PeerDisconnected,
     PeerLeft,
     Signal { data: serde_json::Value },
     Manifest { files: Vec<FileDeclaration> },
@@ -130,6 +131,7 @@ pub struct Handle {
     code: String,
     role: Role,
     credential: [u8; 32],
+    generation: u64,
 }
 
 pub struct Connection<T> {
@@ -142,6 +144,8 @@ struct Peer<T> {
     seen: Instant,
     connection: Option<T>,
     counter: u32,
+    generation: u64,
+    disconnected_at: Option<Instant>,
 }
 
 struct DeclaredFile {
@@ -157,10 +161,18 @@ struct Room<T> {
     manifest_pending: bool,
     manifest_ready: bool,
     signal_count: usize,
+    reconnecting: bool,
+    handshakes: [bool; 2],
 }
 
 impl<T> Room<T> {
     fn expired(&self, now: Instant) -> bool {
+        if self.peers.iter().flatten().any(|peer| {
+            peer.disconnected_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= IDLE_TTL)
+        }) {
+            return true;
+        }
         if self.peers[1].is_none() {
             return now.saturating_duration_since(self.created) >= INVITE_TTL;
         }
@@ -170,6 +182,18 @@ impl<T> Room<T> {
                 .iter()
                 .flatten()
                 .any(|peer| now.saturating_duration_since(peer.seen) >= IDLE_TTL)
+    }
+
+    fn reset_transfer(&mut self) {
+        self.files.clear();
+        self.manifest_pending = false;
+        self.manifest_ready = false;
+        self.signal_count = 0;
+        self.reconnecting = true;
+        self.handshakes = [false; 2];
+        for member in self.peers.iter_mut().flatten() {
+            member.counter = 0;
+        }
     }
 }
 
@@ -210,6 +234,8 @@ fn peer<T>(token: &str, now: Instant) -> Peer<T> {
         seen: now,
         connection: None,
         counter: 0,
+        generation: 0,
+        disconnected_at: None,
     }
 }
 
@@ -321,6 +347,8 @@ impl<T: Clone> Rooms<T> {
                 manifest_pending: false,
                 manifest_ready: false,
                 signal_count: 0,
+                reconnecting: true,
+                handshakes: [false; 2],
             },
         );
         Ok(Lease {
@@ -376,12 +404,19 @@ impl<T: Clone> Rooms<T> {
             return Err(Error::Unauthorized);
         }
         member.seen = now;
+        member.disconnected_at = None;
+        member.generation = member
+            .generation
+            .checked_add(1)
+            .ok_or(Error::InternalError)?;
+        let generation = member.generation;
         member.connection = Some(connection);
         Ok(Connection {
             handle: Handle {
                 code: code.to_owned(),
                 role,
                 credential,
+                generation,
             },
             peer: room.peers[role.other()]
                 .as_ref()
@@ -400,7 +435,10 @@ impl<T: Clone> Rooms<T> {
         let member = room.peers[handle.role.index()]
             .as_mut()
             .ok_or(Error::Unauthorized)?;
-        if !bool::from(member.credential.ct_eq(&handle.credential)) || member.connection.is_none() {
+        if !bool::from(member.credential.ct_eq(&handle.credential))
+            || member.connection.is_none()
+            || member.generation != handle.generation
+        {
             return Err(Error::Unauthorized);
         }
         member.seen = now;
@@ -422,6 +460,9 @@ impl<T: Clone> Rooms<T> {
             .as_ref()
             .and_then(|peer| peer.connection.clone())
             .ok_or(Error::PeerUnavailable)?;
+        if room.reconnecting && !matches!(event, ClientEvent::Signal { .. }) {
+            return Err(Error::PeerUnavailable);
+        }
         let event = match event {
             ClientEvent::Signal { data } => {
                 if serde_json::to_vec(data)
@@ -433,6 +474,18 @@ impl<T: Clone> Rooms<T> {
                     return Err(Error::ProtocolError);
                 }
                 room.signal_count += 1;
+                // 刷新后的双方必须先交换新公钥；旧密文不能消耗新会话的 counter。
+                if room.reconnecting
+                    && data.get("kind").and_then(serde_json::Value::as_str) == Some("hello")
+                {
+                    room.handshakes[handle.role.index()] = true;
+                    if let Some(member) = &mut room.peers[handle.role.index()] {
+                        member.counter = 0;
+                    }
+                    if room.handshakes.iter().all(|ready| *ready) {
+                        room.reconnecting = false;
+                    }
+                }
                 ServerEvent::Signal { data: data.clone() }
             }
             ClientEvent::Manifest { files } => {
@@ -493,6 +546,9 @@ impl<T: Clone> Rooms<T> {
         let counter = u32::from_be_bytes(bytes[2..6].try_into().map_err(|_| Error::ProtocolError)?);
         let id: [u8; 16] = bytes[6..22].try_into().map_err(|_| Error::ProtocolError)?;
         let room = self.room(handle, now)?;
+        if room.reconnecting {
+            return Err(Error::PeerUnavailable);
+        }
         let target = room.peers[handle.role.other()]
             .as_ref()
             .and_then(|peer| peer.connection.clone())
@@ -533,13 +589,45 @@ impl<T: Clone> Rooms<T> {
         Ok(target)
     }
 
-    pub fn disconnect(&mut self, handle: &Handle) -> Vec<T> {
-        let valid = self
-            .rooms
+    fn valid_handle(&self, handle: &Handle) -> bool {
+        self.rooms
             .get(&handle.code)
             .and_then(|room| room.peers[handle.role.index()].as_ref())
-            .is_some_and(|peer| bool::from(peer.credential.ct_eq(&handle.credential)));
-        if !valid {
+            .is_some_and(|peer| {
+                bool::from(peer.credential.ct_eq(&handle.credential))
+                    && peer.generation == handle.generation
+                    && peer.connection.is_some()
+            })
+    }
+
+    /// Socket 短断保留房间与身份，给当前连接重新认证的宽限；不提供离线文件队列。
+    pub fn disconnect(&mut self, handle: &Handle, now: Instant) -> Vec<T> {
+        if !self.valid_handle(handle)
+            || self
+                .rooms
+                .get(&handle.code)
+                .is_some_and(|room| room.expired(now))
+        {
+            return Vec::new();
+        }
+        let room = self.rooms.get_mut(&handle.code).expect("validated room");
+        let member = room.peers[handle.role.index()]
+            .as_mut()
+            .expect("validated peer");
+        member.connection = None;
+        member.seen = now;
+        member.disconnected_at = Some(now);
+        room.reset_transfer();
+        room.peers[handle.role.other()]
+            .as_ref()
+            .and_then(|peer| peer.connection.clone())
+            .into_iter()
+            .collect()
+    }
+
+    /// 只有显式结束或不可恢复的协议错误才删除整个房间。
+    pub fn leave(&mut self, handle: &Handle) -> Vec<T> {
+        if !self.valid_handle(handle) {
             return Vec::new();
         }
         self.rooms

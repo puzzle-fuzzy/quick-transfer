@@ -1,9 +1,23 @@
 import { MAX_FILE_SIZE, safeName, type FileInfo } from './protocol';
+import { validStorageKey } from './session';
+
+export interface StoredFile { url: string; storageKey?: string; dispose(): Promise<void> }
 
 export interface ReceiveSink {
   write(bytes: Uint8Array<ArrayBuffer>): Promise<void>;
-  finish(): Promise<{url: string; dispose(): Promise<void>}>;
+  finish(): Promise<StoredFile>;
   abort(): Promise<void>;
+}
+
+export async function restoreStoredFile(file: FileInfo, storageKey: string): Promise<StoredFile> {
+  if (!validStorageKey(storageKey) || typeof navigator.storage?.getDirectory !== 'function') throw new Error('SAVE_UNAVAILABLE');
+  const root = await navigator.storage.getDirectory();
+  const directory = await root.getDirectoryHandle('quick-transfer');
+  const handle = await directory.getFileHandle(storageKey);
+  const content = await handle.getFile();
+  if (content.size !== file.size) throw new Error('INTEGRITY_ERROR');
+  const url = URL.createObjectURL(content);
+  return { url, storageKey, dispose: async () => { URL.revokeObjectURL(url); await directory.removeEntry(storageKey).catch(() => {}); } };
 }
 
 /** 仅清理上一次异常退出留下且已超过一天的临时文件，不触碰其他活跃页面。 */
@@ -44,7 +58,7 @@ export async function openSink(file: FileInfo): Promise<ReceiveSink> {
         await writer.close();
         const stored = await handle.getFile();
         const url = URL.createObjectURL(stored);
-        return { url, dispose: async () => { URL.revokeObjectURL(url); await clean(); } };
+        return { url, storageKey: key, dispose: async () => { URL.revokeObjectURL(url); await clean(); } };
       },
       async abort() { await writer.abort().catch(() => {}); await clean(); },
     };

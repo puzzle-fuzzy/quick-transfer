@@ -385,7 +385,7 @@ async fn socket_session(mut socket: WebSocket, state: Arc<AppState>) {
     };
     let handle = connection.handle;
     if !send_event(&mut socket, ServerEvent::Ready { code, role }).await {
-        close_room(&state, &handle);
+        detach_peer(&state, &handle);
         return;
     }
     if let Some(peer) = connection.peer
@@ -394,9 +394,10 @@ async fn socket_session(mut socket: WebSocket, state: Arc<AppState>) {
             .is_err()
             || !send_event(&mut socket, ServerEvent::PeerConnected).await)
     {
-        close_room(&state, &handle);
+        detach_peer(&state, &handle);
         return;
     }
+    let mut end_room = false;
     loop {
         tokio::select! {
             outgoing = inbox.recv() => {
@@ -421,11 +422,12 @@ async fn socket_session(mut socket: WebSocket, state: Arc<AppState>) {
                                     Err(error) => Err(error),
                                 }
                             }
-                            Ok(ClientEvent::Leave) => break,
+                            Ok(ClientEvent::Leave) => { end_room = true; break; },
                             Ok(event) => {
                                 let forwarded = state.rooms().forward(&handle, &event, Instant::now());
                                 match forwarded {
                                     Ok((peer, event)) => enqueue(&state, &peer, Payload::Event(event)).await,
+                                    Err(Error::PeerUnavailable) => Ok(()),
                                     Err(error) => Err(error),
                                 }
                             }
@@ -436,6 +438,7 @@ async fn socket_session(mut socket: WebSocket, state: Arc<AppState>) {
                         let target = state.rooms().binary(&handle, &bytes, Instant::now());
                         match target {
                             Ok(peer) => enqueue(&state, &peer, Payload::Binary(bytes)).await,
+                            Err(Error::PeerUnavailable) => Ok(()),
                             Err(error) => Err(error),
                         }
                     }
@@ -448,15 +451,36 @@ async fn socket_session(mut socket: WebSocket, state: Arc<AppState>) {
                     Message::Close(_) => break,
                     _ => Err(Error::ProtocolError),
                 };
-                if let Err(error) = result { send_error(&mut socket, error).await; break; }
+                if let Err(error) = result {
+                    send_error(&mut socket, error).await;
+                    // 写入/队列超时可由原身份恢复；非法协议和授权不能继续沿用。
+                    end_room = !matches!(error, Error::PeerUnavailable | Error::ServerBusy);
+                    break;
+                }
             }
         }
     }
-    close_room(&state, &handle);
+    if end_room {
+        close_room(&state, &handle);
+    } else {
+        detach_peer(&state, &handle);
+    }
     let _ = timeout(Duration::from_secs(1), socket.close()).await;
 }
 
 fn close_room(state: &AppState, handle: &Handle) {
-    let channels = state.rooms().disconnect(handle);
+    let channels = state.rooms().leave(handle);
     notify_closed(channels);
+}
+
+fn detach_peer(state: &AppState, handle: &Handle) {
+    let mut rooms = state.rooms();
+    let peers = rooms.disconnect(handle, Instant::now());
+    // 在锁内先排入暂离通知，防止后续 connect 的 PeerConnected 抢在它前面。
+    for peer in peers {
+        let _ = peer.try_send(Outbound {
+            payload: Payload::Event(ServerEvent::PeerDisconnected),
+            _budget: None,
+        });
+    }
 }

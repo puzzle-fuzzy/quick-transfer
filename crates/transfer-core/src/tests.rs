@@ -15,7 +15,27 @@ fn paired() -> (Rooms<u8>, Handle, Handle, Instant) {
         .connect(&receiver.code, receiver.role, &receiver.token, 2, now)
         .unwrap();
     assert_eq!(receiver_handle.peer, Some(1));
+    handshake(
+        &mut rooms,
+        &sender_handle.handle,
+        &receiver_handle.handle,
+        now,
+    );
     (rooms, sender_handle.handle, receiver_handle.handle, now)
+}
+
+fn handshake(rooms: &mut Rooms<u8>, sender: &Handle, receiver: &Handle, now: Instant) {
+    for handle in [sender, receiver] {
+        rooms
+            .forward(
+                handle,
+                &ClientEvent::Signal {
+                    data: serde_json::json!({ "kind": "hello" }),
+                },
+                now,
+            )
+            .unwrap();
+    }
 }
 
 fn packet(kind: u8, counter: u32, length: usize) -> Bytes {
@@ -43,7 +63,7 @@ fn admit(rooms: &mut Rooms<u8>, sender: &Handle, receiver: &Handle, size: u64, n
 }
 
 #[test]
-fn room_code_and_credentials_are_distinct_and_single_use() {
+fn room_code_and_credentials_are_distinct_and_allow_only_one_live_connection() {
     let now = Instant::now();
     let mut rooms = Rooms::default();
     let lease = rooms.create("source", now, 1_000).unwrap();
@@ -247,12 +267,193 @@ fn relay_requires_receiver_admission_and_tracks_exact_file_bytes() {
 }
 
 #[test]
-fn disconnect_removes_room_and_does_not_affect_another_room() {
+fn explicit_leave_removes_room_and_does_not_affect_another_room() {
     let (mut rooms, sender, _, now) = paired();
     let other = rooms.create("third", now, 0).unwrap();
-    assert_eq!(rooms.disconnect(&sender).len(), 2);
-    assert!(rooms.disconnect(&sender).is_empty());
+    assert_eq!(rooms.leave(&sender).len(), 2);
+    assert!(rooms.leave(&sender).is_empty());
     assert!(rooms.join(&other.code, "fourth", now).is_ok());
+}
+
+#[test]
+fn waiting_room_refresh_recovers_same_identity_and_old_handle_cannot_close_it() {
+    let now = Instant::now();
+    let mut rooms = Rooms::<u8>::default();
+    let lease = rooms.create("owner", now, 0).unwrap();
+    let original = rooms
+        .connect(&lease.code, lease.role, &lease.token, 1, now)
+        .unwrap()
+        .handle;
+    assert!(
+        rooms
+            .disconnect(&original, now + Duration::from_secs(1))
+            .is_empty()
+    );
+    let recovered = rooms
+        .connect(
+            &lease.code,
+            lease.role,
+            &lease.token,
+            3,
+            now + Duration::from_secs(2),
+        )
+        .unwrap();
+    assert!(recovered.peer.is_none());
+    assert_eq!(
+        rooms.touch(&original, now + Duration::from_secs(3)),
+        Err(Error::Unauthorized)
+    );
+    assert!(
+        rooms
+            .disconnect(&original, now + Duration::from_secs(3))
+            .is_empty()
+    );
+    assert!(rooms.leave(&original).is_empty());
+    assert!(
+        rooms
+            .touch(&recovered.handle, now + Duration::from_secs(3))
+            .is_ok()
+    );
+    assert!(
+        rooms
+            .join(&lease.code, "guest", now + Duration::from_secs(3))
+            .is_ok()
+    );
+}
+
+#[test]
+fn disconnected_room_has_exact_grace_and_does_not_extend_invitation() {
+    let now = Instant::now();
+    let mut rooms = Rooms::<u8>::default();
+    let lease = rooms.create("owner", now, 0).unwrap();
+    let handle = rooms
+        .connect(&lease.code, lease.role, &lease.token, 1, now)
+        .unwrap()
+        .handle;
+    rooms.disconnect(&handle, now);
+    assert!(
+        rooms
+            .connect(
+                &lease.code,
+                lease.role,
+                &lease.token,
+                2,
+                now + IDLE_TTL - Duration::from_millis(1)
+            )
+            .is_ok()
+    );
+    let mut rooms = Rooms::<u8>::default();
+    let lease = rooms.create("owner", now, 0).unwrap();
+    let handle = rooms
+        .connect(&lease.code, lease.role, &lease.token, 1, now)
+        .unwrap()
+        .handle;
+    rooms.disconnect(&handle, now);
+    assert_eq!(
+        rooms
+            .connect(&lease.code, lease.role, &lease.token, 2, now + IDLE_TTL)
+            .err(),
+        Some(Error::RoomExpired)
+    );
+
+    let mut rooms = Rooms::<u8>::default();
+    let lease = rooms.create("owner", now, 0).unwrap();
+    let handle = rooms
+        .connect(
+            &lease.code,
+            lease.role,
+            &lease.token,
+            1,
+            now + INVITE_TTL - Duration::from_secs(1),
+        )
+        .unwrap()
+        .handle;
+    rooms.disconnect(&handle, now + INVITE_TTL - Duration::from_secs(1));
+    assert_eq!(
+        rooms
+            .connect(&lease.code, lease.role, &lease.token, 2, now + INVITE_TTL)
+            .err(),
+        Some(Error::RoomExpired)
+    );
+}
+
+#[test]
+fn late_socket_cleanup_does_not_revive_an_already_expired_pair() {
+    let (mut rooms, sender, _, now) = paired();
+    assert!(rooms.disconnect(&sender, now + IDLE_TTL).is_empty());
+    assert_eq!(
+        rooms.touch(&sender, now + IDLE_TTL),
+        Err(Error::RoomExpired)
+    );
+    assert_eq!(rooms.expire(now + IDLE_TTL).len(), 2);
+}
+
+#[test]
+fn refreshed_pair_waits_for_both_hellos_then_resets_counters_and_file_admission() {
+    let now = Instant::now();
+    let mut rooms = Rooms::<u8>::default();
+    let sender = rooms.create("owner", now, 0).unwrap();
+    let receiver = rooms.join(&sender.code, "guest", now).unwrap();
+    let original = rooms
+        .connect(&sender.code, sender.role, &sender.token, 1, now)
+        .unwrap()
+        .handle;
+    let receiver_handle = rooms
+        .connect(&receiver.code, receiver.role, &receiver.token, 2, now)
+        .unwrap()
+        .handle;
+    // 初次配对也不能让未握手的密文进入对端。
+    assert_eq!(
+        rooms.binary(&original, &packet(0, 30, 1), now),
+        Err(Error::PeerUnavailable)
+    );
+    handshake(&mut rooms, &original, &receiver_handle, now);
+    admit(&mut rooms, &original, &receiver_handle, 3, now);
+    assert_eq!(rooms.binary(&original, &packet(1, 50, 3), now), Ok(2));
+    assert_eq!(
+        rooms.binary(&receiver_handle, &packet(0, 60, 1), now),
+        Ok(1)
+    );
+
+    assert_eq!(rooms.disconnect(&original, now), vec![2]);
+    assert_eq!(
+        rooms.binary(&receiver_handle, &packet(0, 90, 1), now),
+        Err(Error::PeerUnavailable)
+    );
+    let resumed = rooms
+        .connect(&sender.code, sender.role, &sender.token, 3, now)
+        .unwrap();
+    assert_eq!(resumed.peer, Some(2));
+    rooms
+        .forward(
+            &resumed.handle,
+            &ClientEvent::Signal {
+                data: serde_json::json!({ "kind": "hello" }),
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        rooms.binary(&resumed.handle, &packet(0, 80, 1), now),
+        Err(Error::PeerUnavailable)
+    );
+    rooms
+        .forward(
+            &receiver_handle,
+            &ClientEvent::Signal {
+                data: serde_json::json!({ "kind": "hello" }),
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(rooms.binary(&resumed.handle, &packet(0, 1, 1), now), Ok(2));
+    assert_eq!(rooms.binary(&receiver_handle, &packet(0, 1, 1), now), Ok(3));
+    assert_eq!(
+        rooms.binary(&resumed.handle, &packet(1, 2, 1), now),
+        Err(Error::Forbidden)
+    );
+    admit(&mut rooms, &resumed.handle, &receiver_handle, 1, now);
+    assert_eq!(rooms.binary(&resumed.handle, &packet(1, 2, 1), now), Ok(2));
 }
 
 #[test]

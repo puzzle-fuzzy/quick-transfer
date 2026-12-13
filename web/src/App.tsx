@@ -34,6 +34,7 @@ function FileList({
 
   const labels: Record<TransferFile['status'], string> = {
     pending: view.role === 'receiver' ? '等待接收' : '待发送',
+    reselect: '待重新选择',
     sending: '发送中',
     receiving: '接收中',
     received: view.role === 'sender' ? '对方已接收' : '已接收',
@@ -104,6 +105,8 @@ function phaseText(view: TransferView) {
   switch (view.phase) {
     case 'creating': return '正在创建房间';
     case 'joining': return '正在加入房间';
+    case 'restoring': return '正在恢复房间';
+    case 'reconnecting': return '等待重新连接';
     case 'waiting': return '等待对方输入房间码';
     case 'connecting': return '正在连接对方';
     case 'verifying': return '等待双方核对校验码';
@@ -155,32 +158,39 @@ export default function App() {
     } else if (!confirmAction && dialog?.open) dialog.close();
   }, [confirmAction]);
 
-  const busy = view.phase === 'creating' || view.phase === 'joining';
+  const busy = ['creating', 'joining', 'restoring'].includes(view.phase);
   const hasRoom = Boolean(view.role && view.code);
   const transferring = view.phase === 'transferring';
   const ended = view.phase === 'closed' || view.phase === 'error';
   const canSelect = !busy && !transferring && (!hasRoom || (view.role !== 'receiver' && !ended));
-  const canSend = view.phase === 'ready' && view.verified && view.peerVerified && view.files.length > 0;
+  const needsReselect = view.files.some((file) => file.status === 'reselect');
+  const canSend = view.phase === 'ready' && view.verified && view.peerVerified && view.files.length > 0 && !needsReselect;
   const hasRetry = view.files.some((file) => ['failed', 'cancelled', 'rejected'].includes(file.status));
   const totalBytes = view.files.reduce((total, file) => total + file.size, 0);
-  const needsVerification = hasRoom && Boolean(view.verification) && !ended;
+  const needsVerification = hasRoom && Boolean(view.verification) && !ended && !['restoring', 'reconnecting'].includes(view.phase);
   const hasReceivedFiles = view.role === 'receiver' && view.files.some((file) => file.downloadUrl);
+  const hasVolatileFiles = view.role === 'receiver' && view.files.some((file) => file.downloadUrl && !file.recoverable);
+  const canRetryConnection = hasRoom && ['reconnecting', 'error'].includes(view.phase);
+  const waitingText = view.phase === 'closed' ? '此房间已结束。'
+    : view.phase === 'error' ? '连接暂时不可用，请重新连接。'
+      : ['restoring', 'reconnecting'].includes(view.phase) ? '连接恢复后可继续接收文件'
+        : '等待发送方发送文件';
   const showTransferActions = (view.role === 'sender' && !transferring && !ended)
     || (view.role === 'receiver' && view.incoming && !ended)
     || (transferring && !view.incoming)
-    || ended || hasReceivedFiles;
+    || ended || hasReceivedFiles || canRetryConnection;
   const remaining = Math.max(0, Math.ceil((view.expiresAt - now) / 1000));
   const expiryText = `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, '0')} 后过期`;
 
   useEffect(() => {
-    if (!transferring && !hasReceivedFiles) return;
+    if (!transferring && !hasVolatileFiles) return;
     const beforeUnload = (event: BeforeUnloadEvent) => {
       event.preventDefault();
       event.returnValue = '';
     };
     window.addEventListener('beforeunload', beforeUnload);
     return () => window.removeEventListener('beforeunload', beforeUnload);
-  }, [transferring, hasReceivedFiles]);
+  }, [transferring, hasVolatileFiles]);
 
   function chooseFiles(event: ChangeEvent<HTMLInputElement>) {
     if (event.target.files) engine.selectFiles(Array.from(event.target.files));
@@ -254,10 +264,11 @@ export default function App() {
           <button
             className="button button-small button-secondary"
             type="button"
+            data-testid="reselect-files"
             onClick={() => fileInput.current?.click()}
             disabled={!canSelect}
           >
-            重新选择
+            {needsReselect ? '重新选择文件' : '重新选择'}
           </button>
         </div>
       ) : (
@@ -405,7 +416,7 @@ export default function App() {
             </div>
 
             <div className="connection-status" role="status" aria-live="polite">
-              {['waiting', 'connecting'].includes(view.phase) && <LoaderCircle className="spinner" size={15} aria-hidden="true" />}
+              {['waiting', 'connecting', 'restoring', 'reconnecting'].includes(view.phase) && <LoaderCircle className="spinner" size={15} aria-hidden="true" />}
               {view.phase === 'ready' && <Check size={15} aria-hidden="true" />}
               <span>{phaseText(view)}</span>
               {view.phase === 'waiting' && view.expiresAt > 0 && <span className="connection-mode">{expiryText}</span>}
@@ -445,11 +456,22 @@ export default function App() {
               {view.role === 'sender' && selector}
               <FileList view={view} onDownload={(id) => engine.downloadRequested(id)} />
               {view.role === 'receiver' && view.files.length === 0 && (
-                <div className="waiting-files">{ended ? '此房间已结束。' : '等待发送方发送文件'}</div>
+                <div className="waiting-files">{waitingText}</div>
               )}
             </div>
 
             {showTransferActions && <div className="transfer-actions">
+              {canRetryConnection && (
+                <button
+                  className="button button-secondary"
+                  type="button"
+                  data-testid="retry-connection"
+                  disabled={busy}
+                  onClick={() => void engine.retryConnection()}
+                >
+                  重新连接
+                </button>
+              )}
               {view.role === 'sender' && !transferring && !ended && (
                 <button
                   className="button button-primary"
@@ -491,7 +513,7 @@ export default function App() {
                   取消传输
                 </button>
               )}
-              {ended && <span className="muted">重新创建或加入房间后可继续传输。</span>}
+              {ended && <span className="muted">{view.phase === 'closed' ? '重新创建或加入房间后可继续传输。' : '可以重新连接，或重新开始。'}</span>}
               {hasReceivedFiles && ['ready', 'closed'].includes(view.phase) && (
                 <button
                   className="button button-quiet"
