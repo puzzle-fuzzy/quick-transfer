@@ -1,0 +1,8 @@
+[Unit]
+Description=Renew Quick Transfer TLS certificate
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/certbot renew --cert-name transfer.yxswy.com --quiet
