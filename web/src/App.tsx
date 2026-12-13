@@ -34,6 +34,8 @@ function FileList({
   onRetry,
   onReselect,
   canReselect,
+  onRemove,
+  canRemove,
   currentBatchIds,
 }: {
   view: TransferView;
@@ -43,6 +45,8 @@ function FileList({
   onRetry?: (id: string) => void;
   onReselect?: (id: string) => void;
   canReselect?: boolean;
+  onRemove?: (id: string) => void;
+  canRemove?: boolean;
   currentBatchIds?: readonly string[];
 }) {
   if (view.files.length === 0) return null;
@@ -115,6 +119,7 @@ function FileList({
               )}
               {file.error && <p className="file-error">{file.error}</p>}
             </div>
+            <div className="file-actions">
             {file.downloadUrl ? (
               <a
                 className="button button-small button-secondary file-action"
@@ -148,6 +153,19 @@ function FileList({
                 重新选择
               </button>
             ) : null}
+            {view.role !== 'receiver' && ['pending', 'reselect'].includes(file.status) && !file.downloadUrl && onRemove && (
+              <button
+                className="button button-small button-quiet file-action"
+                type="button"
+                data-testid={`remove-file-${file.id}`}
+                aria-label={`从待发列表移除 ${file.name}`}
+                disabled={!canRemove}
+                onClick={() => onRemove(file.id)}
+              >
+                移除
+              </button>
+            )}
+            </div>
           </li>
         );
       })}
@@ -494,7 +512,7 @@ export default function App() {
             <section className="send-setup" aria-labelledby="send-heading">
               <h2 id="send-heading">发送文件</h2>
               {selector}
-              <FileList view={view} onDownload={(id) => engine.downloadRequested(id)} />
+              <FileList view={view} onDownload={(id) => engine.downloadRequested(id)} onRemove={(id) => engine.removePendingFile(id)} canRemove={canSelect} />
               <div className="setup-actions">
                 <button
                   className="button button-primary"
@@ -628,6 +646,8 @@ export default function App() {
                 onRetry={(id) => void engine.send([id])}
                 onReselect={(id) => openFilePicker([id])}
                 canReselect={canSelect}
+                onRemove={(id) => engine.removePendingFile(id)}
+                canRemove={canSelect}
               />
               {view.role === 'receiver' && view.files.length === 0 && (
                 <div className="waiting-files">{waitingText}</div>

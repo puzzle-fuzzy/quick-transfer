@@ -109,6 +109,9 @@ h2 { font-size: 17px; line-height: 1.5; font-weight: 600; }
 .file-state { display: inline-flex; align-items: center; gap: 4px; color: #717171; }
 .file-peer { overflow-wrap: anywhere; }
 .file-action { align-self: center; margin-left: 6px; }
+.file-actions { align-self: center; display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px; }
+.file-actions:empty { display: none; }
+.file-actions .file-action { margin-left: 0; }
 .file-error { color: #555; font-size: 12px; line-height: 1.6; margin-top: 6px; overflow-wrap: anywhere; }
 .file-progress { display: flex; flex-direction: column; gap: 5px; margin-top: 10px; }
 .file-progress > span { color: #888; font-size: 11px; }
@@ -180,6 +183,7 @@ progress::-moz-progress-bar { background: #484848; border-radius: 3px; }
   .file-row { grid-template-columns: 20px minmax(0, 1fr); gap: 9px; }
   .file-row.is-selectable { grid-template-columns: 44px minmax(0, 1fr); }
   .file-action { grid-column: 2; justify-self: start; margin: 2px 0 0; }
+  .file-actions { grid-column: 2; justify-self: start; justify-content: flex-start; }
   .dialog-actions { flex-wrap: wrap; }
 }
 

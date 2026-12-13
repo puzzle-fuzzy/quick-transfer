@@ -205,6 +205,16 @@ export class TransferEngine {
     this.update({ files: rows, error: valid.length === files.length ? null : '超过 300 MB 的文件未加入，其他文件已保留。', notice: null });
   };
 
+  removePendingFile = (fileId: string) => {
+    if (this.cleaning || this.view.role === 'receiver' || this.view.incoming || ['creating', 'joining', 'restoring', 'transferring'].includes(this.view.phase)) return;
+    const selected = this.view.files.find(file => file.id === fileId);
+    if (!selected || !['pending', 'reselect'].includes(selected.status) || selected.downloadUrl) return;
+    const files = this.view.files.filter(file => file.id !== fileId);
+    this.selected.delete(fileId);
+    const clearSourceNotice = this.view.notice === this.sourceNotice() && !files.some(file => file.status === 'reselect');
+    this.update({ files, ...(clearSourceNotice ? { notice: null } : {}) });
+  };
+
   private async request(path: string, body: object) {
     const response = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), cache: 'no-store' });
     const value = await response.json();
