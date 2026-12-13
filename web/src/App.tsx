@@ -1,0 +1,544 @@
+import {
+  ArrowDownToLine,
+  ArrowLeftRight,
+  Check,
+  CircleAlert,
+  Copy,
+  File as FileIcon,
+  LoaderCircle,
+  Upload,
+  X,
+} from 'lucide-react';
+import {
+  type ChangeEvent,
+  type DragEvent,
+  type FormEvent,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
+import { TransferEngine, formatBytes, type TransferView } from './lib/engine';
+
+type TransferFile = TransferView['files'][number];
+
+function FileList({
+  view,
+  onDownload,
+}: {
+  view: TransferView;
+  onDownload: (id: string) => void;
+}) {
+  if (view.files.length === 0) return null;
+
+  const labels: Record<TransferFile['status'], string> = {
+    pending: view.role === 'receiver' ? '等待接收' : '待发送',
+    sending: '发送中',
+    receiving: '接收中',
+    received: view.role === 'sender' ? '对方已接收' : '已接收',
+    'download-requested': '已请求保存',
+    failed: '传输失败',
+    cancelled: '已取消',
+    rejected: '已拒收',
+  };
+
+  return (
+    <ul className="file-list" aria-label="文件列表">
+      {view.files.map((file) => {
+        const active = file.status === 'sending' || file.status === 'receiving';
+        const progress = Math.min(file.size, Math.max(0, file.progress));
+        const complete = file.status === 'received' || file.status === 'download-requested';
+        return (
+          <li
+            className="file-row"
+            key={file.id}
+            data-testid={`file-row-${file.id}`}
+            data-file-name={file.name}
+          >
+            <FileIcon className="file-icon" size={20} aria-hidden="true" />
+            <div className="file-detail">
+              <div className="file-name">{file.name}</div>
+              <div className="file-meta">
+                <span>{formatBytes(file.size)}</span>
+                <span className="file-state">
+                  {complete && <Check size={13} aria-hidden="true" />}
+                  {labels[file.status]}
+                </span>
+              </div>
+              {active && (
+                <div className="file-progress">
+                  <progress
+                    max={file.size || 1}
+                    value={progress}
+                    aria-label={`${file.name}传输进度`}
+                  />
+                  <span>{formatBytes(progress)} / {formatBytes(file.size)}</span>
+                </div>
+              )}
+              {file.error && <p className="file-error">{file.error}</p>}
+            </div>
+            {file.downloadUrl && (
+              <a
+                className="button button-small button-secondary file-action"
+                href={file.downloadUrl}
+                download={file.name}
+                data-testid="download-button"
+                aria-label={`保存文件 ${file.name}`}
+                onClick={() => onDownload(file.id)}
+              >
+                <ArrowDownToLine size={15} aria-hidden="true" />
+                保存文件
+              </a>
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function phaseText(view: TransferView) {
+  if (view.incoming) return '收到文件，请确认接收';
+  if (view.phase === 'transferring' && view.role === 'sender' && view.files.every((file) => file.status === 'pending')) return '等待对方接收文件';
+  switch (view.phase) {
+    case 'creating': return '正在创建房间';
+    case 'joining': return '正在加入房间';
+    case 'waiting': return '等待对方输入房间码';
+    case 'connecting': return '正在连接对方';
+    case 'verifying': return '等待双方核对校验码';
+    case 'ready': return '可以传输文件';
+    case 'transferring': return view.incoming ? '收到文件，请确认接收' : '正在传输文件';
+    case 'closed': return '房间已结束';
+    case 'error': return '连接发生问题';
+    default: return '';
+  }
+}
+
+export default function App() {
+  const engine = useMemo(() => new TransferEngine(), []);
+  const view = useSyncExternalStore(engine.subscribe, engine.getSnapshot);
+  const [joinCode, setJoinCode] = useState('');
+  const [dragging, setDragging] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState('');
+  const [confirmAction, setConfirmAction] = useState<'end' | 'clear' | null>(null);
+  const [clearing, setClearing] = useState(false);
+  const [dialogError, setDialogError] = useState('');
+  const [now, setNow] = useState(Date.now);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const endDialog = useRef<HTMLDialogElement>(null);
+  const keepFilesButton = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => () => engine.dispose(), [engine]);
+  useEffect(() => {
+    if (!copied) return;
+    const timeout = window.setTimeout(() => setCopied(false), 2000);
+    return () => window.clearTimeout(timeout);
+  }, [copied]);
+  useEffect(() => {
+    setCopied(false);
+    setCopyError('');
+  }, [view.code]);
+  useEffect(() => {
+    if (view.phase !== 'waiting') return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [view.phase]);
+  useEffect(() => {
+    const dialog = endDialog.current;
+    setDialogError('');
+    if (confirmAction && dialog && !dialog.open) {
+      dialog.showModal();
+      keepFilesButton.current?.focus();
+    } else if (!confirmAction && dialog?.open) dialog.close();
+  }, [confirmAction]);
+
+  const busy = view.phase === 'creating' || view.phase === 'joining';
+  const hasRoom = Boolean(view.role && view.code);
+  const transferring = view.phase === 'transferring';
+  const ended = view.phase === 'closed' || view.phase === 'error';
+  const canSelect = !busy && !transferring && (!hasRoom || (view.role !== 'receiver' && !ended));
+  const canSend = view.phase === 'ready' && view.verified && view.peerVerified && view.files.length > 0;
+  const hasRetry = view.files.some((file) => ['failed', 'cancelled', 'rejected'].includes(file.status));
+  const totalBytes = view.files.reduce((total, file) => total + file.size, 0);
+  const needsVerification = hasRoom && Boolean(view.verification) && !ended;
+  const hasReceivedFiles = view.role === 'receiver' && view.files.some((file) => file.downloadUrl);
+  const showTransferActions = (view.role === 'sender' && !transferring && !ended)
+    || (view.role === 'receiver' && view.incoming && !ended)
+    || (transferring && !view.incoming)
+    || ended || hasReceivedFiles;
+  const remaining = Math.max(0, Math.ceil((view.expiresAt - now) / 1000));
+  const expiryText = `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, '0')} 后过期`;
+
+  useEffect(() => {
+    if (!transferring && !hasReceivedFiles) return;
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', beforeUnload);
+    return () => window.removeEventListener('beforeunload', beforeUnload);
+  }, [transferring, hasReceivedFiles]);
+
+  function chooseFiles(event: ChangeEvent<HTMLInputElement>) {
+    if (event.target.files) engine.selectFiles(Array.from(event.target.files));
+    // 重选同一份文件也要触发 change。
+    event.target.value = '';
+  }
+
+  function dropFiles(event: DragEvent<HTMLDivElement>) {
+    event.preventDefault();
+    setDragging(false);
+    if (canSelect && event.dataTransfer.files.length) {
+      engine.selectFiles(Array.from(event.dataTransfer.files));
+    }
+  }
+
+  function join(event: FormEvent) {
+    event.preventDefault();
+    if (!busy && joinCode.length === 8) void engine.joinRoom(joinCode);
+  }
+
+  async function copyCode() {
+    try {
+      await navigator.clipboard.writeText(view.code);
+      setCopied(true);
+      setCopyError('');
+    } catch {
+      setCopyError('未能复制，请手动选择房间码。');
+    }
+  }
+
+  function leave() {
+    if (hasReceivedFiles || transferring) setConfirmAction('end');
+    else engine.leave();
+  }
+
+  async function confirmDialogAction() {
+    if (clearing) return;
+    if (confirmAction === 'clear') {
+      setClearing(true);
+      setDialogError('');
+      try {
+        await engine.clearReceived();
+        setConfirmAction(null);
+      } catch {
+        setDialogError('未能清除接收文件，请重试。');
+      } finally {
+        setClearing(false);
+      }
+    } else {
+      setConfirmAction(null);
+      engine.leave();
+    }
+  }
+
+  const selector = (
+    <>
+      <input
+        ref={fileInput}
+        className="visually-hidden"
+        type="file"
+        multiple
+        tabIndex={-1}
+        aria-label="选择要发送的文件"
+        data-testid="file-input"
+        onChange={chooseFiles}
+        disabled={!canSelect}
+      />
+      {view.files.length > 0 ? (
+        <div className="files-toolbar">
+          <span className="muted">{view.files.length} 个文件 · {formatBytes(totalBytes)}</span>
+          <button
+            className="button button-small button-secondary"
+            type="button"
+            onClick={() => fileInput.current?.click()}
+            disabled={!canSelect}
+          >
+            重新选择
+          </button>
+        </div>
+      ) : (
+        <div
+          className={`file-picker${dragging ? ' is-dragging' : ''}`}
+          onDragOver={(event) => {
+            event.preventDefault();
+            if (canSelect) setDragging(true);
+          }}
+          onDragLeave={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false);
+          }}
+          onDrop={dropFiles}
+        >
+          <Upload size={27} strokeWidth={1.5} aria-hidden="true" />
+          <button
+            className="button button-secondary"
+            type="button"
+            disabled={!canSelect}
+            onClick={() => fileInput.current?.click()}
+          >
+            选择文件
+          </button>
+          <span className="drop-hint">也可以把文件拖到这里</span>
+        </div>
+      )}
+    </>
+  );
+
+  return (
+    <div className="app-shell">
+      <header className="site-header">
+        <div className="header-content">
+          <a
+            className="brand"
+            href="/"
+            aria-label="quick-transfer 首页"
+            onClick={(event) => {
+              if (hasRoom) {
+                event.preventDefault();
+                leave();
+              }
+            }}
+          >
+            <ArrowLeftRight size={19} strokeWidth={1.8} aria-hidden="true" />
+            <span>quick-transfer</span>
+          </a>
+        </div>
+      </header>
+
+      <main className="workspace">
+        <div className="page-heading">
+          <h1>文件快传</h1>
+          <p>单个文件最多 300 MB，传输时双方保持网页打开。</p>
+        </div>
+
+        {view.error && (
+          <div className="message message-error" role="alert">
+            <CircleAlert size={18} aria-hidden="true" />
+            <span>{view.error}</span>
+            <button className="icon-button" type="button" aria-label="关闭错误提示" onClick={() => engine.clearError()}>
+              <X size={17} aria-hidden="true" />
+            </button>
+          </div>
+        )}
+        {view.notice && view.notice !== '等待对方接收。' && <p className="message message-notice" role="status">{view.notice}</p>}
+
+        {!hasRoom ? (
+          <div className="setup-grid">
+            <section className="send-setup" aria-labelledby="send-heading">
+              <h2 id="send-heading">发送文件</h2>
+              {selector}
+              <FileList view={view} onDownload={(id) => engine.downloadRequested(id)} />
+              <div className="setup-actions">
+                <button
+                  className="button button-primary"
+                  type="button"
+                  data-testid="create-room"
+                  disabled={busy}
+                  onClick={() => void engine.createRoom()}
+                >
+                  {view.phase === 'creating' && <LoaderCircle className="spinner" size={16} aria-hidden="true" />}
+                  {view.phase === 'creating' ? '正在创建…' : '创建房间'}
+                </button>
+              </div>
+            </section>
+            <section className="receive-setup" aria-labelledby="receive-heading">
+              <h2 id="receive-heading">接收文件</h2>
+              <form onSubmit={join}>
+                <label htmlFor="room-code">房间码</label>
+                <input
+                  id="room-code"
+                  name="room-code"
+                  className="room-input"
+                  value={joinCode}
+                  placeholder="输入 8 位房间码"
+                  inputMode="numeric"
+                  pattern="[0-9]{8}"
+                  autoComplete="off"
+                  spellCheck={false}
+                  maxLength={8}
+                  data-testid="room-code"
+                  disabled={busy}
+                  onChange={(event) => setJoinCode(event.target.value.replace(/\D/g, '').slice(0, 8))}
+                />
+                <button
+                  className="button button-secondary join-button"
+                  type="submit"
+                  disabled={busy || joinCode.length !== 8}
+                  data-testid="join-room"
+                >
+                  {view.phase === 'joining' && <LoaderCircle className="spinner" size={16} aria-hidden="true" />}
+                  {view.phase === 'joining' ? '正在加入…' : '加入房间'}
+                </button>
+              </form>
+            </section>
+          </div>
+        ) : (
+          <section className="live-room" aria-label="当前传输房间">
+            <div className="room-header">
+              <div>
+                <div className="room-label">房间码</div>
+                <div className="room-code-line">
+                  <span className="room-code" data-testid="room-code-display">{view.code}</span>
+                  <button
+                    className="button button-small button-quiet"
+                    type="button"
+                    onClick={() => void copyCode()}
+                    aria-label={copied ? '已复制房间码' : '复制房间码'}
+                  >
+                    {copied ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
+                    {copied ? '已复制' : '复制'}
+                  </button>
+                </div>
+                {copyError && <p className="inline-note" role="status">{copyError}</p>}
+              </div>
+              <button
+                className="button button-small button-secondary"
+                type="button"
+                data-testid="leave-room"
+                onClick={leave}
+              >
+                {ended ? '重新开始' : '结束房间'}
+              </button>
+            </div>
+
+            <div className="connection-status" role="status" aria-live="polite">
+              {['waiting', 'connecting'].includes(view.phase) && <LoaderCircle className="spinner" size={15} aria-hidden="true" />}
+              {view.phase === 'ready' && <Check size={15} aria-hidden="true" />}
+              <span>{phaseText(view)}</span>
+              {view.phase === 'waiting' && view.expiresAt > 0 && <span className="connection-mode">{expiryText}</span>}
+              {view.mode === 'direct' && <span className="connection-mode" data-testid="connection-mode">直连</span>}
+              {view.mode === 'relay' && <span className="connection-mode" data-testid="connection-mode">加密中转</span>}
+            </div>
+
+            {needsVerification && (!view.verified || !view.peerVerified) && (
+              <section className="verification" aria-labelledby="verification-heading">
+                <div className="verification-content">
+                  <h2 id="verification-heading">核对两端校验码</h2>
+                  <span className="verification-code" data-testid="verification-code">{view.verification}</span>
+                </div>
+                <div className="verification-action">
+                  <button
+                    className={`button ${view.verified ? 'button-secondary' : 'button-primary'}`}
+                    type="button"
+                    data-testid="confirm-peer"
+                    disabled={view.verified}
+                    onClick={() => engine.confirmVerification()}
+                  >
+                    {view.verified ? <Check size={16} aria-hidden="true" /> : null}
+                    {view.verified ? '已确认一致' : '核对一致'}
+                  </button>
+                  {view.verified && !view.peerVerified && <span className="muted">等待对方确认</span>}
+                </div>
+              </section>
+            )}
+
+            <div className="transfer-body">
+              <div className="section-heading">
+                <h2>{view.role === 'sender' ? '发送文件' : '接收文件'}</h2>
+                {view.role === 'receiver' && view.files.length > 0 && (
+                  <span className="muted">{view.files.length} 个文件 · {formatBytes(totalBytes)}</span>
+                )}
+              </div>
+              {view.role === 'sender' && selector}
+              <FileList view={view} onDownload={(id) => engine.downloadRequested(id)} />
+              {view.role === 'receiver' && view.files.length === 0 && (
+                <div className="waiting-files">{ended ? '此房间已结束。' : '等待发送方发送文件'}</div>
+              )}
+            </div>
+
+            {showTransferActions && <div className="transfer-actions">
+              {view.role === 'sender' && !transferring && !ended && (
+                <button
+                  className="button button-primary"
+                  type="button"
+                  data-testid="send-files"
+                  disabled={!canSend}
+                  onClick={() => void engine.send()}
+                >
+                  {hasRetry ? '重新发送' : '发送文件'}
+                </button>
+              )}
+              {view.role === 'receiver' && view.incoming && !ended && (
+                <>
+                  <button
+                    className="button button-primary"
+                    type="button"
+                    data-testid="accept-transfer"
+                    onClick={() => void engine.accept()}
+                  >
+                    接收文件
+                  </button>
+                  <button
+                    className="button button-secondary"
+                    type="button"
+                    data-testid="reject-transfer"
+                    onClick={() => engine.reject()}
+                  >
+                    拒收
+                  </button>
+                </>
+              )}
+              {transferring && !view.incoming && (
+                <button
+                  className="button button-secondary"
+                  type="button"
+                  data-testid="cancel-transfer"
+                  onClick={() => engine.cancel()}
+                >
+                  取消传输
+                </button>
+              )}
+              {ended && <span className="muted">重新创建或加入房间后可继续传输。</span>}
+              {hasReceivedFiles && ['ready', 'closed'].includes(view.phase) && (
+                <button
+                  className="button button-quiet"
+                  type="button"
+                  data-testid="clear-received"
+                  onClick={() => setConfirmAction('clear')}
+                >
+                  {view.phase === 'closed' ? '清除已接收文件' : '接收下一批'}
+                </button>
+              )}
+              {view.role === 'receiver' && view.files.some((file) => file.downloadUrl) && (
+                <span className="save-note">请逐项保存文件，结束房间后本页接收的文件将被清除。</span>
+              )}
+            </div>}
+          </section>
+        )}
+      </main>
+
+      <dialog
+        ref={endDialog}
+        className="end-dialog"
+        aria-labelledby="end-heading"
+        aria-describedby="end-description"
+        onCancel={(event) => {
+          event.preventDefault();
+          if (!clearing) setConfirmAction(null);
+        }}
+        onClose={() => setConfirmAction(null)}
+      >
+        <h2 id="end-heading">{confirmAction === 'clear' ? '清除本页接收文件？' : '结束房间？'}</h2>
+        <p id="end-description">{confirmAction === 'clear' ? '请先确认需要的文件已保存到设备。清除后，本页将无法再次下载这些文件。' : hasReceivedFiles ? '本页接收的文件将被清除。请确认已完成所需文件的保存。' : '当前传输将被取消，对方也会断开连接。'}</p>
+        {dialogError && <p className="dialog-error" role="alert">{dialogError}</p>}
+        <div className="dialog-actions">
+          <button ref={keepFilesButton} className="button button-secondary" type="button" disabled={clearing} onClick={() => setConfirmAction(null)}>
+            {hasReceivedFiles || confirmAction === 'clear' ? '继续保存' : '继续传输'}
+          </button>
+          <button
+            className="button button-primary"
+            type="button"
+            data-testid={confirmAction === 'clear' ? 'confirm-clear-received' : 'confirm-leave-room'}
+            disabled={clearing}
+            onClick={() => void confirmDialogAction()}
+          >
+            {clearing ? '正在清除…' : confirmAction === 'clear' ? '清除并继续' : '结束房间'}
+          </button>
+        </div>
+      </dialog>
+    </div>
+  );
+}
