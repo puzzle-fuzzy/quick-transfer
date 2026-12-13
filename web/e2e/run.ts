@@ -807,7 +807,8 @@ try {
       await reloadRoom(sender);
       await verifyAgain(sender, receiver);
       await expect(sender.getByTestId(`file-row-${originalFileId}`)).toContainText("已接收");
-      await expect(sender.getByTestId("reselect-files")).toHaveCount(0);
+      await expect(sender.getByTestId("reselect-files")).toHaveText("添加文件");
+      await expect(sender.getByRole("button", { name: "重新选择文件", exact: true })).toHaveCount(0);
       await expect(sender.getByTestId(`reselect-file-${originalFileId}`)).toHaveCount(0);
       await expect(sender.getByText("房间已恢复，请重新选择要发送的文件。", { exact: true })).toHaveCount(0);
       await sender.getByTestId("file-input").setInputFiles([samples[2]]);
