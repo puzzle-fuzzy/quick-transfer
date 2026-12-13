@@ -38,6 +38,11 @@ interface ActiveFile {
   bytes: number;
   sinceAck: number;
 }
+interface TransferScope { operation: number; batch: string }
+/** 已被取消或替代的批次输出属于预期丢弃，不能由迟到的回调结束新批次。 */
+class SupersededTransferOutput extends Error {
+  constructor() { super('STOPPED'); }
+}
 const initial = (): TransferView => ({ phase: 'idle', role: null, code: '', expiresAt: 0, localDeviceName: '', peerDeviceName: null, mode: null, files: [], incoming: false, incomingIds: [], error: null, notice: null });
 const messages: Record<string, string> = {
   INVALID_CODE: '请输入 8 位房间码。', ROOM_NOT_FOUND: '房间不存在或已结束，请核对房间码。',
@@ -476,28 +481,37 @@ export class TransferEngine {
       this.update({ phase: 'ready', notice: this.sourceNotice() ?? (obsolete.includes(this.view.notice ?? '') ? null : this.view.notice) });
     }
   }
-  private frame(kind: 0 | 1, fileId: string, data: Uint8Array<ArrayBuffer>, direct = false): Promise<void> {
+  private frame(kind: 0 | 1, fileId: string, data: Uint8Array<ArrayBuffer>, direct = false, scope?: TransferScope): Promise<void> {
     const generation = this.generation;
     const cipher = this.cipher;
-    const send = this.output.then(async () => {
+    const transfer = scope ?? (kind === 1 ? { operation: this.operation, batch: this.batch } : null);
+    const checkCurrent = () => {
       if (!cipher || generation !== this.generation || cipher !== this.cipher) throw new Error('STOPPED');
-      const packet = await cipher.encrypt(kind, fileId, data);
-      if (generation !== this.generation || cipher !== this.cipher) throw new Error('STOPPED');
+      if (transfer && (transfer.operation !== this.operation || transfer.batch !== this.batch)) throw new SupersededTransferOutput();
+    };
+    const send = this.output.then(async () => {
+      checkCurrent();
+      const packet = await cipher!.encrypt(kind, fileId, data);
+      checkCurrent();
       if (direct) {
         const channel = this.channel;
         if (!channel || channel.readyState !== 'open') throw new Error('PEER_UNAVAILABLE');
         while (channel.bufferedAmount > 262_144) {
           await new Promise(resolve => setTimeout(resolve, 10));
-          if (generation !== this.generation || cipher !== this.cipher || channel.readyState !== 'open') throw new Error('STOPPED');
+          checkCurrent();
+          if (channel.readyState !== 'open') throw new Error('STOPPED');
         }
+        checkCurrent();
         channel.send(packet);
       } else {
         const socket = this.socket;
         if (!socket || socket.readyState !== WebSocket.OPEN) throw new Error('PEER_UNAVAILABLE');
         while (socket.bufferedAmount > 262_144) {
           await new Promise(resolve => setTimeout(resolve, 10));
-          if (generation !== this.generation || cipher !== this.cipher || socket.readyState !== WebSocket.OPEN) throw new Error('STOPPED');
+          checkCurrent();
+          if (socket.readyState !== WebSocket.OPEN) throw new Error('STOPPED');
         }
+        checkCurrent();
         socket.send(packet);
       }
     });
@@ -505,8 +519,11 @@ export class TransferEngine {
     return send;
   }
   private control(data: Record<string, unknown>) {
-    const value = ['offer', 'accept', 'reject', 'file-start', 'file-ready', 'progress', 'file-end', 'complete', 'file-failed', 'cancel'].includes(data.type as string) ? { ...data, batch: this.batch } : data;
-    return this.frame(0, '', encoder.encode(JSON.stringify(value)));
+    const scoped = ['offer', 'accept', 'reject', 'file-start', 'file-ready', 'progress', 'file-end', 'complete', 'file-failed', 'cancel'].includes(data.type as string);
+    const value = scoped ? { ...data, batch: this.batch } : data;
+    // cancel 必须通知旧批次；新批次会等待该队列清空后才发送 manifest。
+    const scope = scoped && data.type !== 'cancel' ? { operation: this.operation, batch: this.batch } : undefined;
+    return this.frame(0, '', encoder.encode(JSON.stringify(value)), false, scope);
   }
 
   private retire(wireId: string) {
@@ -516,7 +533,8 @@ export class TransferEngine {
   private async failFile(wireId: string, error: unknown, notify = true) {
     const logicalId = this.batchWire.get(wireId);
     if (!logicalId) return;
-    const explanation = message(error);
+    const code = error instanceof Error ? error.message : String(error);
+    const explanation = messages[code] ?? messages.FILE_FAILED;
     this.fileFailures.set(wireId, explanation);
     this.retire(wireId);
     const active = this.active;
@@ -723,6 +741,9 @@ export class TransferEngine {
     const logicalIds = new Set(this.batchLogicalIds);
     this.update({ phase: 'transferring', incomingIds: [], files: this.view.files.map(row => logicalIds.has(row.id) ? { ...row, status: 'pending', progress: 0, error: undefined, peerDeviceName: this.view.peerDeviceName ?? undefined } : row), error: null, notice: '等待对方选择接收文件。' });
     try {
+      // 旧取消与密文输出先完成，避免新声明先于旧分片抵达服务器。
+      await this.output;
+      this.checkOperation(operation);
       const offer = [...this.batchWire].map(([wire, logical]) => { const row = rows.find(file => file.id === logical)!; return { id: wire, logicalId: logical, name: row.name, size: row.size }; });
       this.json({ type: 'manifest', files: offer.map(({ id, size }) => ({ id, size })) });
       await this.waitFor(() => this.manifestReady, operation);
@@ -841,6 +862,7 @@ export class TransferEngine {
     });
   }
   private fail(error: unknown) {
+    if (error instanceof SupersededTransferOutput) return;
     this.stopTransfer(message(error), true);
     this.update({ error: message(error) });
   }
