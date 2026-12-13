@@ -15,6 +15,8 @@
 
 项目路径为 `/Users/yxswy/Documents/yxswy57/quick-transfer`，`yxswy57` 是项目总目录。只有项目名称要求小写短横线，内部按技术栈规范命名。
 
+正式域名已规划登记为 `https://transfer.yxswy.com`。目前仅本地运行；生产配置示例见 [deploy/production.env.example](deploy/production.env.example)，域名、配置、部署与验收的状态分别记录在 [域名与部署](docs/deployment.md)。DNS 由用户后续配置，本轮未操作生产环境。
+
 ## 本地开发
 
 工具链固定为 Rust 1.100.0（由 `rust-toolchain.toml` 选择），网页使用 Bun，依赖由 `Cargo.lock` 和 `bun.lock` 锁定。
@@ -82,6 +84,7 @@ bun run test:e2e
 - 接收端优先使用浏览器私有文件存储；不可用时采用内存回退，该回退路径每批总量限制为 300 MB。不能把产品上限当成全部设备均可稳定接收的保证。
 - 房间身份与文件元数据仅保存在当前标签页的 sessionStorage，以便刷新恢复；不使用跨标签页的 localStorage，不持久化文件加密密钥。主动离开时清除自己的身份。服务重启或房间过期后不能恢复已失效的房间。
 - 用户主动离开或清理时释放本页接收文件。对方离开时本页已接收文件仍可保存。浏览器意外退出可能留下私有临时文件，超过一天的残留在下次打开时清理；服务器不持久保存文件内容。
-- 当前限流使用 TCP 对端 IP，未盲目信任转发头。公开反向代理部署前需确定可信代理和真实来源识别，以及正式域名、HTTPS、资源预算、隐私与反馈渠道。
+- 当前限流使用 TCP 对端 IP，未盲目信任转发头。公开反向代理部署前需确定可信代理和真实来源识别，以及 HTTPS、资源预算、隐私与反馈渠道。
+- 后续桌面端统一使用 Tauri 2，交付须包含真实生产一键升级；当前没有桌面工程或更新产物。共享认证入口预留为 `auth.yxswy.com`，尚未接通，当前免登录快传保持不变。
 
 详细设计见 [架构与协议](docs/architecture.md)、[产品范围](docs/product-scope.md)、[开发约定](docs/development-guide.md)。
