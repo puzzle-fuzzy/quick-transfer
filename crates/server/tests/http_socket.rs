@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,6 +32,9 @@ impl Drop for TestServer {
 
 impl TestServer {
     async fn new() -> Self {
+        Self::with_trusted_proxies(Vec::new()).await
+    }
+    async fn with_trusted_proxies(trusted_proxies: Vec<IpAddr>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let state = AppState::new(Config {
@@ -39,6 +42,7 @@ impl TestServer {
             public_origin: ORIGIN.to_owned(),
             web_dir: PathBuf::from("not-existing-test-web"),
             stun_urls: Vec::new(),
+            trusted_proxies,
         });
         let app = router(state.clone());
         let task = tokio::spawn(async move {
@@ -67,6 +71,22 @@ impl TestServer {
             .send()
             .await
             .unwrap()
+    }
+    async fn forwarded_post(
+        &self,
+        path: &str,
+        forwarded: &[&str],
+        value: Value,
+    ) -> reqwest::Response {
+        let mut request = self
+            .client
+            .post(self.url(path))
+            .header("origin", ORIGIN)
+            .json(&value);
+        for address in forwarded {
+            request = request.header("x-forwarded-for", *address);
+        }
+        request.send().await.unwrap()
     }
     async fn create(&self) -> Value {
         self.post("/api/rooms", json!({}))
@@ -149,6 +169,128 @@ fn binary(kind: u8, counter: u32, size: usize) -> Vec<u8> {
         bytes[21] = 1;
     }
     bytes
+}
+
+#[tokio::test]
+async fn trusted_proxy_keeps_create_and_join_limits_per_client_ip() {
+    let server = TestServer::with_trusted_proxies(vec!["127.0.0.1".parse().unwrap()]).await;
+    for source in ["203.0.113.1", "2001:db8::1"] {
+        for _ in 0..10 {
+            assert_eq!(
+                server
+                    .forwarded_post("/api/rooms", &[source], json!({}))
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            server
+                .forwarded_post("/api/rooms", &[source], json!({}))
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        for _ in 0..20 {
+            let response = server
+                .forwarded_post("/api/rooms/join", &[source], json!({"code":"bad"}))
+                .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                response.json::<Value>().await.unwrap()["error"],
+                "INVALID_CODE"
+            );
+        }
+        assert_eq!(
+            server
+                .forwarded_post("/api/rooms/join", &[source], json!({"code":"bad"}))
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+    // IPv6 的不同合法写法不能绕过同一个 IP 的限流。
+    for (path, body) in [
+        ("/api/rooms", json!({})),
+        ("/api/rooms/join", json!({"code":"bad"})),
+    ] {
+        assert_eq!(
+            server
+                .forwarded_post(path, &["2001:0db8:0:0::1"], body)
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+}
+
+#[tokio::test]
+async fn untrusted_connections_cannot_evade_limits_with_forged_headers() {
+    for trusted_proxies in [Vec::new(), vec!["192.0.2.1".parse().unwrap()]] {
+        let server = TestServer::with_trusted_proxies(trusted_proxies).await;
+        for (path, body, limit, allowed) in [
+            ("/api/rooms", json!({}), 10, StatusCode::OK),
+            (
+                "/api/rooms/join",
+                json!({"code":"bad"}),
+                20,
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            for index in 0..=limit {
+                let forwarded = if index == 0 {
+                    "malformed, forged".to_owned()
+                } else {
+                    format!("198.51.100.{index}")
+                };
+                assert_eq!(
+                    server
+                        .forwarded_post(path, &[&forwarded], body.clone())
+                        .await
+                        .status(),
+                    if index < limit {
+                        allowed
+                    } else {
+                        StatusCode::TOO_MANY_REQUESTS
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn trusted_proxy_rejects_invalid_forwarding_without_relaxing_origin() {
+    let server = TestServer::with_trusted_proxies(vec!["127.0.0.1".parse().unwrap()]).await;
+    for (path, body) in [
+        ("/api/rooms", json!({})),
+        ("/api/rooms/join", json!({"code":"bad"})),
+    ] {
+        for forwarded in [
+            vec!["invalid"],
+            vec!["203.0.113.1, 198.51.100.1"],
+            vec!["203.0.113.1:1234"],
+            vec!["[2001:db8::1]"],
+            vec!["203.0.113.1", "203.0.113.1"],
+        ] {
+            let response = server.forwarded_post(path, &forwarded, body.clone()).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                response.json::<Value>().await.unwrap()["error"],
+                "INVALID_REQUEST"
+            );
+        }
+        let response = server
+            .client
+            .post(server.url(path))
+            .header("origin", "https://drive.yxswy.com")
+            .header("x-forwarded-for", "203.0.113.1")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
 }
 
 #[tokio::test]

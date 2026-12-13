@@ -64,6 +64,7 @@ QUICK_TRANSFER_BIND=127.0.0.1:8790 QUICK_TRANSFER_ORIGIN=http://127.0.0.1:8790 c
 | `QUICK_TRANSFER_ORIGIN` | `http://127.0.0.1:5173` | 允许的网页来源，非回环地址必须使用 HTTPS |
 | `QUICK_TRANSFER_WEB_DIR` | `web/dist` | 构建后的网页目录 |
 | `QUICK_TRANSFER_BACKEND` | `http://127.0.0.1:8787` | 仅供 Vite 开发代理选择 Rust 服务 |
+| `QUICK_TRANSFER_TRUSTED_PROXIES` | 空 | 可信代理的精确 IP 列表，逗号分隔；仅这些 TCP 来源可以用单个 `X-Forwarded-For` IP 参与限流 |
 
 ## 验证
 
@@ -84,7 +85,7 @@ bun run test:e2e
 - 接收端优先使用浏览器私有文件存储；不可用时采用内存回退，该回退路径每批总量限制为 300 MB。不能把产品上限当成全部设备均可稳定接收的保证。
 - 房间身份与文件元数据仅保存在当前标签页的 sessionStorage，以便刷新恢复；不使用跨标签页的 localStorage，不持久化文件加密密钥。主动离开时清除自己的身份。服务重启或房间过期后不能恢复已失效的房间。
 - 用户主动离开或清理时释放本页接收文件。对方离开时本页已接收文件仍可保存。浏览器意外退出可能留下私有临时文件，超过一天的残留在下次打开时清理；服务器不持久保存文件内容。
-- 当前限流使用 TCP 对端 IP，未盲目信任转发头。公开反向代理部署前需确定可信代理和真实来源识别，以及 HTTPS、资源预算、隐私与反馈渠道。
+- 默认按 TCP 对端 IP 限流；生产反代可显式配置可信代理，且须覆盖转发头为单个真实来源 IP，不接受客户端转发链。公开部署还需核验 HTTPS、资源预算、隐私与反馈渠道。
 - 后续桌面端统一使用 Tauri 2，交付须包含真实生产一键升级；当前没有桌面工程或更新产物。共享认证入口预留为 `auth.yxswy.com`，尚未接通，当前免登录快传保持不变。
 
 详细设计见 [架构与协议](docs/architecture.md)、[产品范围](docs/product-scope.md)、[开发约定](docs/development-guide.md)。

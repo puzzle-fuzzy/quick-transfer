@@ -1,6 +1,6 @@
 //! 同源 HTTP / WebSocket 适配；服务器只转发短期密文，不落盘保存用户文件。
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -33,6 +33,7 @@ pub struct Config {
     pub public_origin: String,
     pub web_dir: PathBuf,
     pub stun_urls: Vec<String>,
+    pub trusted_proxies: Vec<IpAddr>,
 }
 
 impl Config {
@@ -61,13 +62,39 @@ impl Config {
         let public_origin = parsed.origin().ascii_serialization();
         let web_dir = std::env::var_os("QUICK_TRANSFER_WEB_DIR")
             .map_or_else(|| PathBuf::from("web/dist"), PathBuf::from);
+        let trusted_proxies = match std::env::var("QUICK_TRANSFER_TRUSTED_PROXIES") {
+            Ok(value) => parse_trusted_proxies(&value)?,
+            Err(std::env::VarError::NotPresent) => Vec::new(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(
+                    "QUICK_TRANSFER_TRUSTED_PROXIES must contain comma-separated IP addresses"
+                        .to_owned(),
+                );
+            }
+        };
         Ok(Self {
             bind,
             public_origin,
             web_dir,
             stun_urls: vec!["stun:stun.cloudflare.com:3478".to_owned()],
+            trusted_proxies,
         })
     }
+}
+
+fn parse_trusted_proxies(value: &str) -> Result<Vec<IpAddr>, String> {
+    if value.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    value
+        .split(',')
+        .map(|address| {
+            address.trim().parse().map_err(|_| {
+                "QUICK_TRANSFER_TRUSTED_PROXIES must contain comma-separated IP addresses"
+                    .to_owned()
+            })
+        })
+        .collect()
 }
 
 enum Payload {
@@ -172,6 +199,29 @@ impl From<Error> for ApiError {
     }
 }
 
+fn client_ip(
+    trusted_proxies: &[IpAddr],
+    peer: IpAddr,
+    headers: &HeaderMap,
+) -> Result<IpAddr, ApiError> {
+    if !trusted_proxies.contains(&peer) {
+        return Ok(peer);
+    }
+    // 可信代理须覆盖此头为单个客户端 IP，不接受客户端自带的链或重复头。
+    let mut forwarded = headers.get_all("x-forwarded-for").iter();
+    let Some(address) = forwarded.next() else {
+        return Ok(peer);
+    };
+    if forwarded.next().is_some() {
+        return Err(ApiError(Error::InvalidRequest));
+    }
+    address
+        .to_str()
+        .ok()
+        .and_then(|address| address.parse().ok())
+        .ok_or(ApiError(Error::InvalidRequest))
+}
+
 fn origin(config: &Config, headers: &HeaderMap, required: bool) -> Result<(), ApiError> {
     let given = headers
         .get(header::ORIGIN)
@@ -274,17 +324,19 @@ struct Create {}
 async fn create(
     State(state): State<Arc<AppState>>,
     ConnectInfo(address): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     body: Result<Json<Create>, JsonRejection>,
 ) -> Result<Json<quick_transfer_core::Lease>, ApiError> {
     let _ = body.map_err(|_| ApiError(Error::InvalidRequest))?;
+    let source = client_ip(&state.config.trusted_proxies, address.ip(), &headers)?;
     let unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| ApiError(Error::InternalError))?
         .as_millis()
         .try_into()
         .map_err(|_| ApiError(Error::InternalError))?;
-    let lease = state
-        .with_rooms(|rooms| rooms.create(&address.ip().to_string(), Instant::now(), unix_ms))?;
+    let lease =
+        state.with_rooms(|rooms| rooms.create(&source.to_string(), Instant::now(), unix_ms))?;
     Ok(Json(lease))
 }
 
@@ -297,11 +349,13 @@ struct Join {
 async fn join(
     State(state): State<Arc<AppState>>,
     ConnectInfo(address): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     body: Result<Json<Join>, JsonRejection>,
 ) -> Result<Json<quick_transfer_core::Lease>, ApiError> {
     let Json(body) = body.map_err(|_| ApiError(Error::InvalidRequest))?;
-    let lease = state
-        .with_rooms(|rooms| rooms.join(&body.code, &address.ip().to_string(), Instant::now()))?;
+    let source = client_ip(&state.config.trusted_proxies, address.ip(), &headers)?;
+    let lease =
+        state.with_rooms(|rooms| rooms.join(&body.code, &source.to_string(), Instant::now()))?;
     Ok(Json(lease))
 }
 
@@ -495,3 +549,6 @@ fn detach_peer(state: &AppState, handle: &Handle) {
         }
     });
 }
+
+#[cfg(test)]
+mod tests;
