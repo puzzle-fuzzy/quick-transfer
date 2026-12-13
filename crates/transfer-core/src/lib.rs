@@ -12,7 +12,8 @@ use subtle::ConstantTimeEq;
 pub const MAX_FILE_SIZE: u64 = 300_000_000;
 pub const MAX_FILES: usize = 32;
 pub const MAX_FRAME_SIZE: usize = 65_536;
-pub const MAX_CONTROL_SIZE: usize = 16_384;
+// 整批文件名可能包含多字节文字；控制帧与 WebSocket 共用 64 KiB 总长上限。
+pub const MAX_CONTROL_SIZE: usize = 64 * 1024;
 pub const FRAME_HEADER_SIZE: usize = 22;
 pub const GCM_TAG_SIZE: usize = 16;
 pub const INVITE_TTL: Duration = Duration::from_secs(600);

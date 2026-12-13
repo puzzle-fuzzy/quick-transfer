@@ -256,6 +256,36 @@ fn disconnect_removes_room_and_does_not_affect_another_room() {
 }
 
 #[test]
+fn long_unicode_batch_control_fits_without_relaxing_frame_limit() {
+    let (mut rooms, sender, _, now) = paired();
+    let files: Vec<_> = (1..=MAX_FILES)
+        .map(|index| {
+            serde_json::json!({
+                "id": format!("{index:032x}"),
+                "name": "文".repeat(240),
+                "size": 1,
+            })
+        })
+        .collect();
+    let offer =
+        serde_json::to_vec(&serde_json::json!({ "type": "offer", "files": files })).unwrap();
+    assert!(offer.len() > 16 * 1024);
+    // GCM 密文在明文长度之外另有固定 tag；后端不解析文件名，只验证帧总长。
+    let control = packet(0, 1, offer.len());
+    assert!(control.len() < MAX_FRAME_SIZE);
+    assert_eq!(rooms.binary(&sender, &control, now), Ok(2));
+    let exact_limit = packet(0, 2, MAX_FRAME_SIZE - FRAME_HEADER_SIZE - GCM_TAG_SIZE);
+    assert_eq!(exact_limit.len(), 64 * 1024);
+    assert_eq!(rooms.binary(&sender, &exact_limit, now), Ok(2));
+    let oversized = packet(0, 3, MAX_FRAME_SIZE - FRAME_HEADER_SIZE - GCM_TAG_SIZE + 1);
+    assert_eq!(oversized.len(), 64 * 1024 + 1);
+    assert_eq!(
+        rooms.binary(&sender, &oversized, now),
+        Err(Error::ProtocolError)
+    );
+}
+
+#[test]
 fn frames_reject_oversized_invalid_headers_and_zero_counters() {
     let (mut rooms, sender, _, now) = paired();
     assert_eq!(
