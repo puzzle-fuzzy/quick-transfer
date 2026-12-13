@@ -1,0 +1,11 @@
+.DS_Store
+/target/
+**/node_modules/
+**/dist/
+/.codegraph/
+/.artifacts/
+/work/
+.env
+.env.*
+!.env.example
+*.log
