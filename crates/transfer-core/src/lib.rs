@@ -16,7 +16,6 @@ pub const MAX_FRAME_SIZE: usize = 65_536;
 pub const MAX_CONTROL_SIZE: usize = 64 * 1024;
 pub const FRAME_HEADER_SIZE: usize = 22;
 pub const GCM_TAG_SIZE: usize = 16;
-pub const INVITE_TTL: Duration = Duration::from_secs(600);
 pub const IDLE_TTL: Duration = Duration::from_secs(120);
 const SESSION_TTL: Duration = Duration::from_secs(86_400);
 const MAX_ROOMS: usize = 128;
@@ -119,6 +118,8 @@ pub enum ServerEvent {
     PeerConnected,
     PeerDisconnected,
     PeerLeft,
+    RoomClosed,
+    MemberExpired,
     Signal { data: serde_json::Value },
     Manifest { files: Vec<FileDeclaration> },
     ManifestReady,
@@ -132,6 +133,12 @@ pub struct Handle {
     role: Role,
     credential: [u8; 32],
     generation: u64,
+    member_epoch: u64,
+}
+
+pub struct Notification<T> {
+    pub target: T,
+    pub event: ServerEvent,
 }
 
 pub struct Connection<T> {
@@ -146,6 +153,13 @@ struct Peer<T> {
     counter: u32,
     generation: u64,
     disconnected_at: Option<Instant>,
+    member_epoch: u64,
+}
+
+impl<T> Peer<T> {
+    fn expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.disconnected_at.unwrap_or(self.seen)) >= IDLE_TTL
+    }
 }
 
 struct DeclaredFile {
@@ -163,25 +177,13 @@ struct Room<T> {
     signal_count: usize,
     reconnecting: bool,
     handshakes: [bool; 2],
+    next_member_epoch: u64,
 }
 
 impl<T> Room<T> {
     fn expired(&self, now: Instant) -> bool {
-        if self.peers.iter().flatten().any(|peer| {
-            peer.disconnected_at
-                .is_some_and(|at| now.saturating_duration_since(at) >= IDLE_TTL)
-        }) {
-            return true;
-        }
-        if self.peers[1].is_none() {
-            return now.saturating_duration_since(self.created) >= INVITE_TTL;
-        }
         now.saturating_duration_since(self.created) >= SESSION_TTL
-            || self
-                .peers
-                .iter()
-                .flatten()
-                .any(|peer| now.saturating_duration_since(peer.seen) >= IDLE_TTL)
+            || self.peers.iter().flatten().all(|peer| peer.expired(now))
     }
 
     fn reset_transfer(&mut self) {
@@ -228,7 +230,7 @@ fn digest(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
-fn peer<T>(token: &str, now: Instant) -> Peer<T> {
+fn peer<T>(token: &str, now: Instant, member_epoch: u64) -> Peer<T> {
     Peer {
         credential: digest(token),
         seen: now,
@@ -236,6 +238,7 @@ fn peer<T>(token: &str, now: Instant) -> Peer<T> {
         counter: 0,
         generation: 0,
         disconnected_at: None,
+        member_epoch,
     }
 }
 
@@ -288,22 +291,60 @@ impl<T: Clone> Rooms<T> {
         Ok(())
     }
 
-    /// 清理时返回连接，使适配层可以通知并关闭两端，不保留传输内容。
-    pub fn expire(&mut self, now: Instant) -> Vec<T> {
-        let mut connections = Vec::new();
-        self.rooms.retain(|_, room| {
-            if !room.expired(now) {
-                return true;
+    /// 回收超时成员；仍有在线成员时只腾出该槽，不结束别人的房间。
+    pub fn expire(&mut self, now: Instant) -> Vec<Notification<T>> {
+        let codes = self.rooms.keys().cloned().collect::<Vec<_>>();
+        let mut notifications = Vec::new();
+        for code in codes {
+            if self.rooms.get(&code).is_some_and(|room| room.expired(now)) {
+                notifications.extend(self.close(&code));
+                continue;
             }
-            connections.extend(
+            let room = self.rooms.get_mut(&code).expect("existing room");
+            let mut removed = false;
+            for member in &mut room.peers {
+                if member.as_ref().is_some_and(|peer| peer.expired(now)) {
+                    if let Some(connection) = member.take().and_then(|peer| peer.connection) {
+                        notifications.push(Notification {
+                            target: connection,
+                            event: ServerEvent::MemberExpired,
+                        });
+                    }
+                    removed = true;
+                }
+            }
+            if removed {
+                room.reset_transfer();
+                notifications.extend(
+                    room.peers
+                        .iter()
+                        .flatten()
+                        .filter_map(|peer| peer.connection.clone())
+                        .map(|target| Notification {
+                            target,
+                            event: ServerEvent::PeerLeft,
+                        }),
+                );
+            }
+        }
+        notifications
+    }
+
+    fn close(&mut self, code: &str) -> Vec<Notification<T>> {
+        self.rooms
+            .remove(code)
+            .into_iter()
+            .flat_map(|room| {
                 room.peers
-                    .iter()
+                    .into_iter()
                     .flatten()
-                    .filter_map(|peer| peer.connection.clone()),
-            );
-            false
-        });
-        connections
+                    .filter_map(|peer| peer.connection)
+            })
+            .map(|target| Notification {
+                target,
+                event: ServerEvent::RoomClosed,
+            })
+            .collect()
     }
 
     pub fn clear(&mut self) -> Vec<T> {
@@ -320,7 +361,6 @@ impl<T: Clone> Rooms<T> {
 
     pub fn create(&mut self, source: &str, now: Instant, unix_ms: u64) -> Result<Lease, Error> {
         self.rate(source, true, now)?;
-        self.expire(now);
         if self.rooms.len() >= MAX_ROOMS {
             return Err(Error::ServerBusy);
         }
@@ -336,19 +376,20 @@ impl<T: Clone> Rooms<T> {
             }
         };
         let token = URL_SAFE_NO_PAD.encode(random::<32>()?);
-        let expires_at = unix_ms.saturating_add(INVITE_TTL.as_millis() as u64);
+        let expires_at = unix_ms.saturating_add(SESSION_TTL.as_millis() as u64);
         self.rooms.insert(
             code.clone(),
             Room {
                 created: now,
                 expires_at,
-                peers: [Some(peer(&token, now)), None],
+                peers: [Some(peer(&token, now, 1)), None],
                 files: HashMap::new(),
                 manifest_pending: false,
                 manifest_ready: false,
                 signal_count: 0,
                 reconnecting: true,
                 handshakes: [false; 2],
+                next_member_epoch: 1,
             },
         );
         Ok(Lease {
@@ -368,14 +409,24 @@ impl<T: Clone> Rooms<T> {
         if room.expired(now) {
             return Err(Error::RoomExpired);
         }
-        if room.peers[1].is_some() {
-            return Err(Error::RoomFull);
-        }
+        let index = room
+            .peers
+            .iter()
+            .position(Option::is_none)
+            .ok_or(Error::RoomFull)?;
+        room.next_member_epoch = room
+            .next_member_epoch
+            .checked_add(1)
+            .ok_or(Error::InternalError)?;
         let token = URL_SAFE_NO_PAD.encode(random::<32>()?);
-        room.peers[1] = Some(peer(&token, now));
+        room.peers[index] = Some(peer(&token, now, room.next_member_epoch));
         Ok(Lease {
             code: code.to_owned(),
-            role: Role::Receiver,
+            role: if index == 0 {
+                Role::Sender
+            } else {
+                Role::Receiver
+            },
             token,
             expires_at: room.expires_at,
         })
@@ -399,6 +450,9 @@ impl<T: Clone> Rooms<T> {
         let member = room.peers[role.index()]
             .as_mut()
             .ok_or(Error::Unauthorized)?;
+        if member.expired(now) {
+            return Err(Error::RoomExpired);
+        }
         let credential = digest(token);
         if !bool::from(member.credential.ct_eq(&credential)) || member.connection.is_some() {
             return Err(Error::Unauthorized);
@@ -417,6 +471,7 @@ impl<T: Clone> Rooms<T> {
                 role,
                 credential,
                 generation,
+                member_epoch: member.member_epoch,
             },
             peer: room.peers[role.other()]
                 .as_ref()
@@ -438,8 +493,12 @@ impl<T: Clone> Rooms<T> {
         if !bool::from(member.credential.ct_eq(&handle.credential))
             || member.connection.is_none()
             || member.generation != handle.generation
+            || member.member_epoch != handle.member_epoch
         {
             return Err(Error::Unauthorized);
+        }
+        if member.expired(now) {
+            return Err(Error::RoomExpired);
         }
         member.seen = now;
         Ok(room)
@@ -596,6 +655,7 @@ impl<T: Clone> Rooms<T> {
             .is_some_and(|peer| {
                 bool::from(peer.credential.ct_eq(&handle.credential))
                     && peer.generation == handle.generation
+                    && peer.member_epoch == handle.member_epoch
                     && peer.connection.is_some()
             })
     }
@@ -625,19 +685,29 @@ impl<T: Clone> Rooms<T> {
             .collect()
     }
 
-    /// 只有显式结束或不可恢复的协议错误才删除整个房间。
-    pub fn leave(&mut self, handle: &Handle) -> Vec<T> {
+    /// 主动离开和协议错误只撤销当前成员，最后一个在线成员离开才立即关房。
+    pub fn leave(&mut self, handle: &Handle, now: Instant) -> Vec<Notification<T>> {
         if !self.valid_handle(handle) {
             return Vec::new();
         }
-        self.rooms
-            .remove(&handle.code)
-            .into_iter()
-            .flat_map(|room| {
-                room.peers
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|peer| peer.connection)
+        let room = self.rooms.get_mut(&handle.code).expect("validated room");
+        room.peers[handle.role.index()] = None;
+        room.reset_transfer();
+        if !room
+            .peers
+            .iter()
+            .flatten()
+            .any(|peer| peer.connection.is_some() && !peer.expired(now))
+        {
+            return self.close(&handle.code);
+        }
+        room.peers
+            .iter()
+            .flatten()
+            .filter_map(|peer| peer.connection.clone())
+            .map(|target| Notification {
+                target,
+                event: ServerEvent::PeerLeft,
             })
             .collect()
     }

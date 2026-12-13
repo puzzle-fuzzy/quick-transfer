@@ -86,7 +86,7 @@ impl TestServer {
             .await
             .unwrap()
     }
-    async fn socket(&self, lease: &Value) -> Socket {
+    async fn authenticate(&self, lease: &Value) -> Socket {
         let mut request = format!("ws://{}/api/socket", self.address)
             .into_client_request()
             .unwrap();
@@ -95,6 +95,10 @@ impl TestServer {
             .insert("origin", ORIGIN.parse().unwrap());
         let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
         socket.send(Message::Text(json!({"type":"authenticate", "code":lease["code"], "role":lease["role"], "token":lease["token"]}).to_string().into())).await.unwrap();
+        socket
+    }
+    async fn socket(&self, lease: &Value) -> Socket {
+        let mut socket = self.authenticate(lease).await;
         assert_eq!(event(&mut socket).await["type"], "ready");
         socket
     }
@@ -261,12 +265,14 @@ async fn socket_relays_control_manifest_and_bounded_file_data() {
         .unwrap();
     assert_eq!(event(&mut sender).await["error"], "TRANSFER_LIMIT");
     assert_eq!(event(&mut receiver).await["type"], "peer-left");
+    send(&mut receiver, json!({"type":"ping"})).await;
+    assert_eq!(event(&mut receiver).await["type"], "pong");
     assert_eq!(
         server
             .post("/api/rooms/join", json!({"code":code}))
             .await
             .status(),
-        StatusCode::NOT_FOUND
+        StatusCode::OK
     );
 }
 
@@ -326,6 +332,19 @@ async fn page_refresh_keeps_room_and_same_credential_can_reconnect() {
     ));
     send(&mut resumed, json!({"type":"leave"})).await;
     assert_eq!(event(&mut receiver).await["type"], "peer-left");
+    send(&mut receiver, json!({"type":"ping"})).await;
+    assert_eq!(event(&mut receiver).await["type"], "pong");
+    let replacement = server.join(owner["code"].as_str().unwrap()).await;
+    assert_eq!(replacement["role"], "sender");
+    let mut fresh_sender = server.socket(&replacement).await;
+    assert_eq!(event(&mut receiver).await["type"], "peer-connected");
+    assert_eq!(event(&mut fresh_sender).await["type"], "peer-connected");
+    hello(&mut fresh_sender, &mut receiver).await;
+    send(&mut fresh_sender, json!({"type":"leave"})).await;
+    assert_eq!(event(&mut receiver).await["type"], "peer-left");
+    send(&mut receiver, json!({"type":"leave"})).await;
+    // 等待最后成员的关闭握手，保证删除已经落地而不是依赖调度时序。
+    assert!(matches!(receiver.next().await, Some(Ok(Message::Close(_)))));
     assert_eq!(
         server
             .post("/api/rooms/join", json!({"code":owner["code"]}))
@@ -351,4 +370,47 @@ async fn waiting_sender_refresh_does_not_need_a_new_room_code() {
     hello(&mut sender, &mut receiver).await;
     send(&mut sender, json!({"type":"leave"})).await;
     assert_eq!(event(&mut receiver).await["type"], "peer-left");
+}
+
+#[tokio::test]
+async fn either_member_can_leave_and_replacements_cannot_reuse_old_identity() {
+    let server = TestServer::new().await;
+    let first = server.create().await;
+    let second = server.join(first["code"].as_str().unwrap()).await;
+    let mut sender = server.socket(&first).await;
+    let mut receiver = server.socket(&second).await;
+    assert_eq!(event(&mut sender).await["type"], "peer-connected");
+    assert_eq!(event(&mut receiver).await["type"], "peer-connected");
+    hello(&mut sender, &mut receiver).await;
+    sender
+        .send(Message::Binary(binary(0, 99, 1).into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        receiver.next().await.unwrap().unwrap(),
+        Message::Binary(_)
+    ));
+    send(&mut receiver, json!({"type":"leave"})).await;
+    assert_eq!(event(&mut sender).await["type"], "peer-left");
+    send(&mut sender, json!({"type":"ping"})).await;
+    assert_eq!(event(&mut sender).await["type"], "pong");
+    let replacement = server.join(first["code"].as_str().unwrap()).await;
+    assert_eq!(replacement["role"], "receiver");
+    let mut stale = server.authenticate(&second).await;
+    assert_eq!(event(&mut stale).await["error"], "UNAUTHORIZED");
+    let mut fresh_receiver = server.socket(&replacement).await;
+    assert_eq!(event(&mut sender).await["type"], "peer-connected");
+    assert_eq!(event(&mut fresh_receiver).await["type"], "peer-connected");
+    hello(&mut sender, &mut fresh_receiver).await;
+    sender
+        .send(Message::Binary(binary(0, 1, 1).into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        fresh_receiver.next().await.unwrap().unwrap(),
+        Message::Binary(_)
+    ));
+    server.state.shutdown();
+    assert_eq!(event(&mut sender).await["type"], "room-closed");
+    assert_eq!(event(&mut fresh_receiver).await["type"], "room-closed");
 }

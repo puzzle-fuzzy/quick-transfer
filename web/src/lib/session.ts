@@ -13,6 +13,7 @@ export interface SavedRoom {
   interrupted: boolean;
   savedAt: number;
   paired?: boolean;
+  waitingForMember?: boolean;
   closed?: boolean;
 }
 function tabStorage(): Storage | null {
@@ -44,6 +45,7 @@ export function readRoom(storage = tabStorage(), now = Date.now()): SavedRoom | 
       !Number.isSafeInteger(lease.expiresAt) || lease.expiresAt <= 0 ||
       !Number.isSafeInteger(value.savedAt) || value.savedAt > now + 300_000 || now - value.savedAt > MAX_AGE ||
       (value.paired !== undefined && typeof value.paired !== 'boolean') || (value.closed !== undefined && typeof value.closed !== 'boolean') ||
+      (value.waitingForMember !== undefined && typeof value.waitingForMember !== 'boolean') ||
       typeof value.interrupted !== 'boolean' || !Array.isArray(value.files) || value.files.length > MAX_FILES ||
       (value.files.length > 0 && !validFiles(value.files)) || value.files.some(file =>
         !['pending', 'received', 'download-requested', 'failed'].includes(file.status) ||

@@ -201,6 +201,87 @@ async function saveAndCheck(page: Page, name: string, expected: Buffer, target: 
   expect(digest(readFileSync(path))).toBe(digest(expected));
 }
 
+async function leaveRoom(page: Page, hasReceivedFiles = false) {
+  await page.getByTestId("leave-room").click();
+  if (hasReceivedFiles) await page.getByTestId("confirm-leave-room").click();
+  await expect(page.getByTestId("create-room")).toBeVisible();
+  await expect(page).toHaveURL(new URL("/", baseUrl).href);
+}
+
+async function expectOldIdentityDenied(page: Page, lease: { code: string; role: string; token: string }) {
+  // 测试凭据仅存在脚本内存，不写报告或错误快照。
+  const result = await page.evaluate((identity) => new Promise<string>((resolve) => {
+    const endpoint = new URL("/api/socket", location.href);
+    endpoint.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    const socket = new WebSocket(endpoint);
+    const timer = setTimeout(() => { socket.close(); resolve("TIMEOUT"); }, 5000);
+    socket.onopen = () => socket.send(JSON.stringify({ type: "authenticate", code: identity.code, role: identity.role, token: identity.token }));
+    socket.onmessage = (event) => {
+      const value = JSON.parse(event.data);
+      clearTimeout(timer);
+      socket.close();
+      resolve(value.type === "error" ? value.error : value.type);
+    };
+    socket.onerror = () => { clearTimeout(timer); socket.close(); resolve("SOCKET_ERROR"); };
+  }), lease);
+  expect(result).toBe("UNAUTHORIZED");
+}
+
+async function memberLease(page: Page): Promise<{ code: string; role: string; token: string }> {
+  return page.evaluate(() => JSON.parse(sessionStorage.getItem("quick-transfer.room.v1")!).lease);
+}
+
+async function replaceMembers(sender: Page, receiver: Page, address: string, oldSender: { code: string; role: string; token: string }) {
+  const replacementSenderContext = await context(true);
+  const replacementReceiverContext = await context(true, true);
+  const replacementSender = await replacementSenderContext.newPage();
+  const replacementReceiver = await replacementReceiverContext.newPage();
+  const roomCode = new URL(address).hash.slice("#/room/".length);
+  try {
+    // 创建者离开后，下一位补发送槽；创建并不授予永久房主身份。
+    await replacementSender.goto(address);
+    await expect(replacementSender.getByTestId("room-code-display")).toHaveText(roomCode);
+    await expect(replacementSender.getByRole("heading", { name: "发送文件", exact: true })).toBeVisible();
+    await expect(replacementSender.getByTestId("file-input")).toHaveCount(1);
+    await expectOldIdentityDenied(sender, oldSender);
+    await verifyAgain(replacementSender, receiver);
+    await receiver.getByTestId("clear-received").click();
+    await receiver.getByTestId("confirm-clear-received").click();
+    await expect(receiver.locator("a[download]")).toHaveCount(0);
+    await replacementSender.getByTestId("file-input").setInputFiles([samples[0]]);
+    await replacementSender.getByTestId("send-files").click();
+    await receiver.getByTestId("accept-transfer").click();
+    await saveAndCheck(receiver, samples[0].name, samples[0].buffer, "after-creator-left.txt");
+    await screenshot(receiver, "member-replacement-sender-mobile");
+
+    const oldReceiver = await memberLease(receiver);
+    await leaveRoom(receiver, true);
+    await expect(replacementSender.getByTestId("room-code-display")).toHaveText(roomCode);
+    await expect(replacementSender.getByText("房间已结束", { exact: true })).toHaveCount(0);
+    // 接收者离开也只释放自身槽位，下一位接收者可以继续使用同一个房间。
+    await replacementReceiver.goto(address);
+    await expect(replacementReceiver.getByTestId("room-code-display")).toHaveText(roomCode);
+    await expect(replacementReceiver.getByRole("heading", { name: "接收文件", exact: true })).toBeVisible();
+    await expectOldIdentityDenied(receiver, oldReceiver);
+    await verifyAgain(replacementSender, replacementReceiver);
+    await expect(replacementSender.getByTestId("send-files")).toBeEnabled();
+    await replacementSender.getByTestId("send-files").click();
+    await replacementReceiver.getByTestId("accept-transfer").click();
+    await saveAndCheck(replacementReceiver, samples[0].name, samples[0].buffer, "after-receiver-left.txt");
+    await leaveRoom(replacementSender);
+    await expect(replacementReceiver.getByTestId("room-code-display")).toHaveText(roomCode);
+    await expect(replacementReceiver.locator("a[download]")).toHaveCount(1);
+    await leaveRoom(replacementReceiver, true);
+    const emptyRoom = await receiver.request.post(`${baseUrl}/api/rooms/join`, {
+      headers: { Origin: baseUrl }, data: { code: roomCode },
+    });
+    expect([404, 410]).toContain(emptyRoom.status());
+  } finally {
+    await replacementSenderContext.close();
+    await replacementReceiverContext.close();
+  }
+}
+
 async function transfer(forceRelay: boolean, mobileReceiver: boolean) {
   const linkEntry = forceRelay && mobileReceiver;
   const paired = await pair(forceRelay, mobileReceiver, samples, false, linkEntry);
@@ -263,9 +344,12 @@ async function transfer(forceRelay: boolean, mobileReceiver: boolean) {
     await screenshot(receiver, `${mode}-receiver-complete${mobileReceiver ? "-mobile" : ""}`);
     // 不能仅凭按钮点击向另一端声称系统已完成落盘。
     await expect(receiver.getByText("已请求保存", { exact: true }).first()).toBeVisible();
-    await sender.getByTestId("leave-room").click();
-    await expect(sender).toHaveURL(new URL("/", baseUrl).href);
-    await expect(receiver.getByText("房间已结束", { exact: true })).toBeVisible();
+    const sharedAddress = receiver.url();
+    const roomCode = new URL(sharedAddress).hash.slice("#/room/".length);
+    const oldSender = linkEntry ? await memberLease(sender) : null;
+    await leaveRoom(sender);
+    await expect(receiver.getByTestId("room-code-display")).toHaveText(roomCode);
+    await expect(receiver.getByText("房间已结束", { exact: true })).toHaveCount(0);
     await expect(receiver.locator("a[download]")).toHaveCount(samples.length);
     const afterClose = receiver.waitForEvent("download");
     await receiver.locator(`a[download=${JSON.stringify(samples[0].name)}]`).click();
@@ -274,13 +358,19 @@ async function transfer(forceRelay: boolean, mobileReceiver: boolean) {
     await savedAfterClose.saveAs(afterClosePath);
     expect(digest(readFileSync(afterClosePath))).toBe(digest(samples[0].buffer));
     if (linkEntry) {
-      const oldAddress = receiver.url();
-      await sender.goto(oldAddress);
+      await replaceMembers(sender, receiver, sharedAddress, oldSender!);
+      await sender.goto(sharedAddress);
       await expect(sender.getByRole("alert")).toContainText(/不存在|已结束|过期/);
       await expect(sender.getByTestId("room-code-display")).toHaveCount(0);
       await reloadRoom(sender);
       await expect(sender.getByRole("alert")).toContainText(/不存在|已结束|过期/);
       await expect(sender.getByTestId("room-code-display")).toHaveCount(0);
+    } else {
+      await leaveRoom(receiver, true);
+      const emptyRoom = await sender.request.post(`${baseUrl}/api/rooms/join`, {
+        headers: { Origin: baseUrl }, data: { code: roomCode },
+      });
+      expect([404, 410]).toContain(emptyRoom.status());
     }
   } finally {
     await paired.senderContext.close();
@@ -393,7 +483,7 @@ try {
     await layoutContext.close();
   });
   await check("WebRTC 直连多文件、空文件与逐文件下载摘要", () => transfer(false, false));
-  await check("房间网址分享进入、导航保护与手机加密中转下载摘要", () => transfer(true, true));
+  await check("房间网址分享、无房主成员替换与空房删除", () => transfer(true, true));
   await check("16 MiB 文件通过直连背压与接收确认后摘要一致", () => largeTransfer(16 * 1024 * 1024, false));
   await check("恰好300 MB文件通过加密中转后摘要一致", () => largeTransfer(300_000_000, true));
 
@@ -572,12 +662,15 @@ try {
       await reloadRoom(sender);
       await expect(sender.getByTestId("create-room")).toBeVisible();
       await expect(sender.getByTestId("room-code-display")).toHaveCount(0);
-      // 显式结束不能仅靠刷新恢复身份或再次复活原房间。
-      await expect(receiver.getByText("房间已结束", { exact: true })).toBeVisible();
+      // 一个成员离开不关闭房间，剩余成员刷新后仍保留身份和接收文件。
+      await expect(receiver.getByTestId("room-code-display")).toHaveText(originalCode);
+      await expect(receiver.getByText("房间已结束", { exact: true })).toHaveCount(0);
       await reloadRoom(receiver);
-      await expect(receiver.getByText("房间已结束", { exact: true })).toBeVisible();
+      await expect(receiver.getByTestId("room-code-display")).toHaveText(originalCode);
+      await expect(receiver.getByText("房间已结束", { exact: true })).toHaveCount(0);
       await expect(receiver.getByTestId("confirm-peer")).toHaveCount(0);
-      await saveAndCheck(receiver, samples[0].name, samples[0].buffer, "refresh-closed-room-retained.txt");
+      await saveAndCheck(receiver, samples[0].name, samples[0].buffer, "refresh-after-member-left.txt");
+      await leaveRoom(receiver, true);
       const endedRoom = await receiver.request.post(`${baseUrl}/api/rooms/join`, {
         headers: { Origin: baseUrl }, data: { code: originalCode },
       });

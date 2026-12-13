@@ -110,11 +110,12 @@ function phaseText(view: TransferView) {
     case 'restoring': return '正在恢复房间';
     case 'reconnecting': return '等待重新连接';
     case 'waiting': return '等待对方输入房间码';
+    case 'waiting-peer': return '等待新成员加入';
     case 'connecting': return '正在连接对方';
     case 'verifying': return '等待双方核对校验码';
     case 'ready': return '可以传输文件';
     case 'transferring': return view.incoming ? '收到文件，请确认接收' : '正在传输文件';
-    case 'closed': return '房间已结束';
+    case 'closed': return '已离开房间';
     case 'error': return '连接发生问题';
     default: return '';
   }
@@ -134,7 +135,6 @@ export default function App() {
   const [confirmAction, setConfirmAction] = useState<'end' | 'clear' | null>(null);
   const [clearing, setClearing] = useState(false);
   const [dialogError, setDialogError] = useState('');
-  const [now, setNow] = useState(Date.now);
   const fileInput = useRef<HTMLInputElement>(null);
   const endDialog = useRef<HTMLDialogElement>(null);
   const keepFilesButton = useRef<HTMLButtonElement>(null);
@@ -173,12 +173,6 @@ export default function App() {
     return () => { window.removeEventListener('hashchange', onNavigation); window.removeEventListener('popstate', onNavigation); };
   }, [engine, entryRoute]);
   useEffect(() => {
-    if (view.phase !== 'waiting') return;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [view.phase]);
-  useEffect(() => {
     const dialog = endDialog.current;
     setDialogError('');
     if (confirmAction && dialog && !dialog.open) {
@@ -200,16 +194,15 @@ export default function App() {
   const hasReceivedFiles = view.role === 'receiver' && view.files.some((file) => file.downloadUrl);
   const hasVolatileFiles = view.role === 'receiver' && view.files.some((file) => file.downloadUrl && !file.recoverable);
   const canRetryConnection = hasRoom && ['reconnecting', 'error'].includes(view.phase);
-  const waitingText = view.phase === 'closed' ? '此房间已结束。'
-    : view.phase === 'error' ? '连接暂时不可用，请重新连接。'
+  const waitingText = view.phase === 'closed' ? '当前会话已结束。'
+    : view.phase === 'waiting-peer' ? '等待新成员加入后继续接收文件'
+      : view.phase === 'error' ? '连接暂时不可用，请重新连接。'
       : ['restoring', 'reconnecting'].includes(view.phase) ? '连接恢复后可继续接收文件'
         : '等待发送方发送文件';
   const showTransferActions = (view.role === 'sender' && !transferring && !ended)
     || (view.role === 'receiver' && view.incoming && !ended)
     || (transferring && !view.incoming)
     || ended || hasReceivedFiles || canRetryConnection;
-  const remaining = Math.max(0, Math.ceil((view.expiresAt - now) / 1000));
-  const expiryText = `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, '0')} 后过期`;
 
   useEffect(() => {
     if (!transferring && !hasVolatileFiles) return;
@@ -458,7 +451,7 @@ export default function App() {
                 data-testid="leave-room"
                 onClick={leave}
               >
-                {ended ? '重新开始' : '结束房间'}
+                {ended ? '重新开始' : '离开房间'}
               </button>
             </div>
 
@@ -466,7 +459,6 @@ export default function App() {
               {['waiting', 'connecting', 'restoring', 'reconnecting'].includes(view.phase) && <LoaderCircle className="spinner" size={15} aria-hidden="true" />}
               {view.phase === 'ready' && <Check size={15} aria-hidden="true" />}
               <span>{phaseText(view)}</span>
-              {view.phase === 'waiting' && view.expiresAt > 0 && <span className="connection-mode">{expiryText}</span>}
               {view.mode === 'direct' && <span className="connection-mode" data-testid="connection-mode">直连</span>}
               {view.mode === 'relay' && <span className="connection-mode" data-testid="connection-mode">加密中转</span>}
             </div>
@@ -561,7 +553,7 @@ export default function App() {
                 </button>
               )}
               {ended && <span className="muted">{view.phase === 'closed' ? '重新创建或加入房间后可继续传输。' : '可以重新连接，或重新开始。'}</span>}
-              {hasReceivedFiles && ['ready', 'closed'].includes(view.phase) && (
+              {hasReceivedFiles && ['ready', 'closed', 'waiting-peer', 'reconnecting'].includes(view.phase) && (
                 <button
                   className="button button-quiet"
                   type="button"
@@ -572,7 +564,7 @@ export default function App() {
                 </button>
               )}
               {view.role === 'receiver' && view.files.some((file) => file.downloadUrl) && (
-                <span className="save-note">请逐项保存文件，结束房间后本页接收的文件将被清除。</span>
+                <span className="save-note">请逐项保存文件，离开房间后本页接收的文件将被清除。</span>
               )}
             </div>}
           </section>
@@ -590,8 +582,8 @@ export default function App() {
         }}
         onClose={() => setConfirmAction(null)}
       >
-        <h2 id="end-heading">{confirmAction === 'clear' ? '清除本页接收文件？' : '结束房间？'}</h2>
-        <p id="end-description">{confirmAction === 'clear' ? '请先确认需要的文件已保存到设备。清除后，本页将无法再次下载这些文件。' : hasReceivedFiles ? '本页接收的文件将被清除。请确认已完成所需文件的保存。' : '当前传输将被取消，对方也会断开连接。'}</p>
+        <h2 id="end-heading">{confirmAction === 'clear' ? '清除本页接收文件？' : '离开房间？'}</h2>
+        <p id="end-description">{confirmAction === 'clear' ? '请先确认需要的文件已保存到设备。清除后，本页将无法再次下载这些文件。' : hasReceivedFiles ? '本页接收的文件将被清除。请确认已完成所需文件的保存。' : '当前传输将被取消。对方仍可留在房间中。'}</p>
         {dialogError && <p className="dialog-error" role="alert">{dialogError}</p>}
         <div className="dialog-actions">
           <button ref={keepFilesButton} className="button button-secondary" type="button" disabled={clearing} onClick={() => setConfirmAction(null)}>
@@ -604,7 +596,7 @@ export default function App() {
             disabled={clearing}
             onClick={() => void confirmDialogAction()}
           >
-            {clearing ? '正在清除…' : confirmAction === 'clear' ? '清除并继续' : '结束房间'}
+            {clearing ? '正在清除…' : confirmAction === 'clear' ? '清除并继续' : '离开房间'}
           </button>
         </div>
       </dialog>

@@ -15,8 +15,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::SinkExt;
 use quick_transfer_core::{
-    ClientEvent, Error, Handle, MAX_CONTROL_SIZE, MAX_FILE_SIZE, MAX_FILES, MAX_FRAME_SIZE, Rooms,
-    ServerEvent,
+    ClientEvent, Error, Handle, MAX_CONTROL_SIZE, MAX_FILE_SIZE, MAX_FILES, MAX_FRAME_SIZE,
+    Notification, Rooms, ServerEvent,
 };
 use serde::Deserialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -104,9 +104,14 @@ impl AppState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+    fn with_rooms<R>(&self, action: impl FnOnce(&mut Rooms<Channel>) -> R) -> R {
+        let mut rooms = self.rooms();
+        // 回收及通知与新加入使用同一把锁，避免新配对通知抢在旧成员离开之前。
+        notify_members(rooms.expire(Instant::now()));
+        action(&mut rooms)
+    }
     pub fn expire(&self) {
-        let channels = self.rooms().expire(Instant::now());
-        notify_closed(channels);
+        self.with_rooms(|_| {});
     }
     pub fn shutdown(&self) {
         let channels = self.rooms().clear();
@@ -117,7 +122,16 @@ impl AppState {
 fn notify_closed(channels: Vec<Channel>) {
     for channel in channels {
         let _ = channel.try_send(Outbound {
-            payload: Payload::Event(ServerEvent::PeerLeft),
+            payload: Payload::Event(ServerEvent::RoomClosed),
+            _budget: None,
+        });
+    }
+}
+
+fn notify_members(notifications: Vec<Notification<Channel>>) {
+    for notification in notifications {
+        let _ = notification.target.try_send(Outbound {
+            payload: Payload::Event(notification.event),
             _budget: None,
         });
     }
@@ -270,8 +284,7 @@ async fn create(
         .try_into()
         .map_err(|_| ApiError(Error::InternalError))?;
     let lease = state
-        .rooms()
-        .create(&address.ip().to_string(), Instant::now(), unix_ms)?;
+        .with_rooms(|rooms| rooms.create(&address.ip().to_string(), Instant::now(), unix_ms))?;
     Ok(Json(lease))
 }
 
@@ -288,8 +301,7 @@ async fn join(
 ) -> Result<Json<quick_transfer_core::Lease>, ApiError> {
     let Json(body) = body.map_err(|_| ApiError(Error::InvalidRequest))?;
     let lease = state
-        .rooms()
-        .join(&body.code, &address.ip().to_string(), Instant::now())?;
+        .with_rooms(|rooms| rooms.join(&body.code, &address.ip().to_string(), Instant::now()))?;
     Ok(Json(lease))
 }
 
@@ -371,9 +383,8 @@ async fn socket_session(mut socket: WebSocket, state: Arc<AppState>) {
         return;
     };
     let (outbound, mut inbox) = mpsc::channel(16);
-    let connected = state
-        .rooms()
-        .connect(&code, role, &token, outbound, Instant::now());
+    let connected =
+        state.with_rooms(|rooms| rooms.connect(&code, role, &token, outbound, Instant::now()));
     // 原始凭据只用于首次认证，之后用核心返回的会话句柄。
     drop(token);
     let connection = match connected {
@@ -397,12 +408,12 @@ async fn socket_session(mut socket: WebSocket, state: Arc<AppState>) {
         detach_peer(&state, &handle);
         return;
     }
-    let mut end_room = false;
+    let mut leave_member = false;
     loop {
         tokio::select! {
             outgoing = inbox.recv() => {
                 let Some(outgoing) = outgoing else { break; };
-                let should_close = matches!(&outgoing.payload, Payload::Event(ServerEvent::PeerLeft));
+                let should_close = matches!(&outgoing.payload, Payload::Event(ServerEvent::RoomClosed | ServerEvent::MemberExpired));
                 let written = match outgoing.payload {
                     Payload::Event(event) => send_event(&mut socket, event).await,
                     Payload::Binary(bytes) => matches!(timeout(WRITE_TIMEOUT, socket.send(Message::Binary(bytes))).await, Ok(Ok(()))),
@@ -415,16 +426,16 @@ async fn socket_session(mut socket: WebSocket, state: Arc<AppState>) {
                     Message::Text(text) if text.len() <= MAX_CONTROL_SIZE => {
                         match serde_json::from_str::<ClientEvent>(&text) {
                             Ok(ClientEvent::Ping) => {
-                                let touched = state.rooms().touch(&handle, Instant::now());
+                                let touched = state.with_rooms(|rooms| rooms.touch(&handle, Instant::now()));
                                 match touched {
                                     Ok(()) if send_event(&mut socket, ServerEvent::Pong).await => Ok(()),
                                     Ok(()) => Err(Error::PeerUnavailable),
                                     Err(error) => Err(error),
                                 }
                             }
-                            Ok(ClientEvent::Leave) => { end_room = true; break; },
+                            Ok(ClientEvent::Leave) => { leave_member = true; break; },
                             Ok(event) => {
-                                let forwarded = state.rooms().forward(&handle, &event, Instant::now());
+                                let forwarded = state.with_rooms(|rooms| rooms.forward(&handle, &event, Instant::now()));
                                 match forwarded {
                                     Ok((peer, event)) => enqueue(&state, &peer, Payload::Event(event)).await,
                                     Err(Error::PeerUnavailable) => Ok(()),
@@ -435,7 +446,7 @@ async fn socket_session(mut socket: WebSocket, state: Arc<AppState>) {
                         }
                     }
                     Message::Binary(bytes) => {
-                        let target = state.rooms().binary(&handle, &bytes, Instant::now());
+                        let target = state.with_rooms(|rooms| rooms.binary(&handle, &bytes, Instant::now()));
                         match target {
                             Ok(peer) => enqueue(&state, &peer, Payload::Binary(bytes)).await,
                             Err(Error::PeerUnavailable) => Ok(()),
@@ -443,44 +454,44 @@ async fn socket_session(mut socket: WebSocket, state: Arc<AppState>) {
                         }
                     }
                     Message::Ping(payload) => {
-                        let touched = state.rooms().touch(&handle, Instant::now());
+                        let touched = state.with_rooms(|rooms| rooms.touch(&handle, Instant::now()));
                         if touched.is_err() || !matches!(timeout(WRITE_TIMEOUT, socket.send(Message::Pong(payload))).await, Ok(Ok(()))) { break; }
                         Ok(())
                     }
-                    Message::Pong(_) => state.rooms().touch(&handle, Instant::now()),
+                    Message::Pong(_) => state.with_rooms(|rooms| rooms.touch(&handle, Instant::now())),
                     Message::Close(_) => break,
                     _ => Err(Error::ProtocolError),
                 };
                 if let Err(error) = result {
                     send_error(&mut socket, error).await;
                     // 写入/队列超时可由原身份恢复；非法协议和授权不能继续沿用。
-                    end_room = !matches!(error, Error::PeerUnavailable | Error::ServerBusy);
+                    leave_member = !matches!(error, Error::PeerUnavailable | Error::ServerBusy);
                     break;
                 }
             }
         }
     }
-    if end_room {
-        close_room(&state, &handle);
+    if leave_member {
+        remove_member(&state, &handle);
     } else {
         detach_peer(&state, &handle);
     }
     let _ = timeout(Duration::from_secs(1), socket.close()).await;
 }
 
-fn close_room(state: &AppState, handle: &Handle) {
-    let channels = state.rooms().leave(handle);
-    notify_closed(channels);
+fn remove_member(state: &AppState, handle: &Handle) {
+    state.with_rooms(|rooms| notify_members(rooms.leave(handle, Instant::now())));
 }
 
 fn detach_peer(state: &AppState, handle: &Handle) {
-    let mut rooms = state.rooms();
-    let peers = rooms.disconnect(handle, Instant::now());
-    // 在锁内先排入暂离通知，防止后续 connect 的 PeerConnected 抢在它前面。
-    for peer in peers {
-        let _ = peer.try_send(Outbound {
-            payload: Payload::Event(ServerEvent::PeerDisconnected),
-            _budget: None,
-        });
-    }
+    state.with_rooms(|rooms| {
+        let peers = rooms.disconnect(handle, Instant::now());
+        // 在锁内先排入暂离通知，防止后续 connect 的 PeerConnected 抢在它前面。
+        for peer in peers {
+            let _ = peer.try_send(Outbound {
+                payload: Payload::Event(ServerEvent::PeerDisconnected),
+                _budget: None,
+            });
+        }
+    });
 }

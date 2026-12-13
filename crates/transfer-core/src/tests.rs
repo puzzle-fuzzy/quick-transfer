@@ -69,7 +69,7 @@ fn room_code_and_credentials_are_distinct_and_allow_only_one_live_connection() {
     let lease = rooms.create("source", now, 1_000).unwrap();
     assert_eq!(lease.code.len(), 8);
     assert!(lease.code.bytes().all(|byte| byte.is_ascii_digit()));
-    assert_eq!(lease.expires_at, 601_000);
+    assert_eq!(lease.expires_at, 86_401_000);
     assert_eq!(lease.token.len(), 43);
     assert_eq!(
         rooms
@@ -136,7 +136,7 @@ fn abandoned_invites_and_idle_peers_expire() {
     let mut rooms = Rooms::<u8>::default();
     let lease = rooms.create("owner", now, 0).unwrap();
     assert_eq!(
-        rooms.join(&lease.code, "other", now + INVITE_TTL).err(),
+        rooms.join(&lease.code, "other", now + IDLE_TTL).err(),
         Some(Error::RoomExpired)
     );
     let (mut rooms, sender, receiver, now) = paired();
@@ -147,7 +147,13 @@ fn abandoned_invites_and_idle_peers_expire() {
         .touch(&receiver, now + Duration::from_secs(119))
         .unwrap();
     assert!(rooms.expire(now + Duration::from_secs(120)).is_empty());
-    assert_eq!(rooms.expire(now + Duration::from_secs(239)).len(), 2);
+    let notices = rooms.expire(now + Duration::from_secs(239));
+    assert_eq!(notices.len(), 2);
+    assert!(
+        notices
+            .iter()
+            .all(|notice| matches!(notice.event, ServerEvent::RoomClosed))
+    );
     assert_eq!(
         rooms.touch(&sender, now + Duration::from_secs(240)),
         Err(Error::RoomNotFound)
@@ -267,12 +273,192 @@ fn relay_requires_receiver_admission_and_tracks_exact_file_bytes() {
 }
 
 #[test]
-fn explicit_leave_removes_room_and_does_not_affect_another_room() {
-    let (mut rooms, sender, _, now) = paired();
+fn explicit_leave_releases_only_own_slot_and_preserves_the_other_member() {
+    let (mut rooms, sender, receiver, now) = paired();
+    let code = sender.code.clone();
     let other = rooms.create("third", now, 0).unwrap();
-    assert_eq!(rooms.leave(&sender).len(), 2);
-    assert!(rooms.leave(&sender).is_empty());
+    let notices = rooms.leave(&sender, now);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].target, 2);
+    assert!(matches!(notices[0].event, ServerEvent::PeerLeft));
+    assert!(rooms.leave(&sender, now).is_empty());
+    assert!(rooms.touch(&receiver, now).is_ok());
+    let newcomer = rooms.join(&code, "newcomer", now).unwrap();
+    assert_eq!(newcomer.role, Role::Sender);
+    let replacement = rooms
+        .connect(&code, newcomer.role, &newcomer.token, 3, now)
+        .unwrap();
+    assert_eq!(replacement.peer, Some(2));
+    assert!(replacement.handle.member_epoch > sender.member_epoch);
+    assert_eq!(rooms.touch(&sender, now), Err(Error::Unauthorized));
+    assert!(rooms.leave(&sender, now).is_empty());
+    assert!(rooms.touch(&replacement.handle, now).is_ok());
     assert!(rooms.join(&other.code, "fourth", now).is_ok());
+    // 换成员必须重建握手，不能沿用上一成员已经通过的密文准入。
+    assert_eq!(
+        rooms.binary(&receiver, &packet(0, 1, 1), now),
+        Err(Error::PeerUnavailable)
+    );
+    handshake(&mut rooms, &replacement.handle, &receiver, now);
+    assert_eq!(
+        rooms.binary(&replacement.handle, &packet(0, 1, 1), now),
+        Ok(2)
+    );
+}
+
+#[test]
+fn last_explicit_member_removes_room_even_if_another_identity_was_temporarily_reserved() {
+    let (mut rooms, sender, receiver, now) = paired();
+    rooms.disconnect(&receiver, now);
+    assert!(rooms.leave(&sender, now).is_empty());
+    assert_eq!(
+        rooms.join(&sender.code, "next", now).err(),
+        Some(Error::RoomNotFound)
+    );
+    assert_eq!(rooms.touch(&receiver, now), Err(Error::RoomNotFound));
+
+    let (mut rooms, sender, receiver, now) = paired();
+    rooms.leave(&sender, now);
+    assert!(rooms.leave(&receiver, now).is_empty());
+    assert_eq!(
+        rooms.join(&receiver.code, "next", now).err(),
+        Some(Error::RoomNotFound)
+    );
+}
+
+#[test]
+fn expired_member_and_unclaimed_slot_do_not_end_a_live_members_room() {
+    let (mut rooms, sender, receiver, now) = paired();
+    rooms.disconnect(&receiver, now);
+    rooms
+        .touch(&sender, now + IDLE_TTL - Duration::from_secs(1))
+        .unwrap();
+    let notices = rooms.expire(now + IDLE_TTL);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].target, 1);
+    assert!(matches!(notices[0].event, ServerEvent::PeerLeft));
+    assert!(rooms.touch(&sender, now + IDLE_TTL).is_ok());
+    let replacement = rooms
+        .join(&sender.code, "replacement", now + IDLE_TTL)
+        .unwrap();
+    assert_eq!(replacement.role, Role::Receiver);
+    assert_eq!(
+        rooms.touch(&receiver, now + IDLE_TTL),
+        Err(Error::Unauthorized)
+    );
+    // 已获得准入但从未连接的标签页也只占用120秒，不会永久封住空槽。
+    rooms
+        .touch(&sender, now + IDLE_TTL * 2 - Duration::from_secs(1))
+        .unwrap();
+    let notices = rooms.expire(now + IDLE_TTL * 2);
+    assert_eq!(notices.len(), 1);
+    assert!(matches!(notices[0].event, ServerEvent::PeerLeft));
+    let fresh = rooms
+        .join(&sender.code, "fresh", now + IDLE_TTL * 2)
+        .unwrap();
+    assert_eq!(fresh.role, Role::Receiver);
+    assert_eq!(
+        rooms
+            .connect(
+                &fresh.code,
+                replacement.role,
+                &replacement.token,
+                4,
+                now + IDLE_TTL * 2
+            )
+            .err(),
+        Some(Error::Unauthorized)
+    );
+    assert!(
+        rooms
+            .connect(&fresh.code, fresh.role, &fresh.token, 5, now + IDLE_TTL * 2)
+            .is_ok()
+    );
+}
+
+#[test]
+fn idle_socket_expiry_revokes_only_its_member_and_keeps_the_room_online() {
+    let (mut rooms, sender, receiver, now) = paired();
+    rooms
+        .touch(&sender, now + IDLE_TTL - Duration::from_secs(1))
+        .unwrap();
+    let notices = rooms.expire(now + IDLE_TTL);
+    assert_eq!(notices.len(), 2);
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.target == 2 && matches!(notice.event, ServerEvent::MemberExpired))
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.target == 1 && matches!(notice.event, ServerEvent::PeerLeft))
+    );
+    assert!(
+        notices
+            .iter()
+            .all(|notice| !matches!(notice.event, ServerEvent::RoomClosed))
+    );
+    assert!(rooms.touch(&sender, now + IDLE_TTL).is_ok());
+    assert_eq!(
+        rooms.touch(&receiver, now + IDLE_TTL),
+        Err(Error::Unauthorized)
+    );
+    let replacement = rooms
+        .join(&sender.code, "replacement", now + IDLE_TTL)
+        .unwrap();
+    assert_eq!(replacement.role, Role::Receiver);
+    assert!(
+        rooms
+            .connect(
+                &sender.code,
+                replacement.role,
+                &replacement.token,
+                3,
+                now + IDLE_TTL
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn online_single_member_has_no_ten_minute_invitation_cutoff_but_keeps_absolute_lifetime() {
+    let now = Instant::now();
+    let mut rooms = Rooms::<u8>::default();
+    let lease = rooms.create("first", now, 0).unwrap();
+    let member = rooms
+        .connect(&lease.code, lease.role, &lease.token, 1, now)
+        .unwrap()
+        .handle;
+    for minute in 1..=11 {
+        rooms
+            .touch(&member, now + Duration::from_secs(minute * 60))
+            .unwrap();
+        assert!(
+            rooms
+                .expire(now + Duration::from_secs(minute * 60))
+                .is_empty()
+        );
+    }
+    assert!(
+        rooms
+            .join(&lease.code, "second", now + Duration::from_secs(661))
+            .is_ok()
+    );
+    // 只保留原来的24小时绝对上限，不借持续心跳无限延长同一房间。
+    for minute in 12..1440 {
+        rooms.expire(now + Duration::from_secs(minute * 60));
+        rooms
+            .touch(&member, now + Duration::from_secs(minute * 60))
+            .unwrap();
+    }
+    let notices = rooms.expire(now + SESSION_TTL);
+    assert_eq!(notices.len(), 1);
+    assert!(matches!(notices[0].event, ServerEvent::RoomClosed));
+    assert_eq!(
+        rooms.join(&lease.code, "new", now + SESSION_TTL).err(),
+        Some(Error::RoomNotFound)
+    );
 }
 
 #[test]
@@ -308,7 +494,11 @@ fn waiting_room_refresh_recovers_same_identity_and_old_handle_cannot_close_it() 
             .disconnect(&original, now + Duration::from_secs(3))
             .is_empty()
     );
-    assert!(rooms.leave(&original).is_empty());
+    assert!(
+        rooms
+            .leave(&original, now + Duration::from_secs(3))
+            .is_empty()
+    );
     assert!(
         rooms
             .touch(&recovered.handle, now + Duration::from_secs(3))
@@ -322,7 +512,7 @@ fn waiting_room_refresh_recovers_same_identity_and_old_handle_cannot_close_it() 
 }
 
 #[test]
-fn disconnected_room_has_exact_grace_and_does_not_extend_invitation() {
+fn disconnected_room_has_exact_grace_for_the_last_reserved_member() {
     let now = Instant::now();
     let mut rooms = Rooms::<u8>::default();
     let lease = rooms.create("owner", now, 0).unwrap();
@@ -364,16 +554,15 @@ fn disconnected_room_has_exact_grace_and_does_not_extend_invitation() {
             lease.role,
             &lease.token,
             1,
-            now + INVITE_TTL - Duration::from_secs(1),
+            now + IDLE_TTL - Duration::from_secs(1),
         )
         .unwrap()
         .handle;
-    rooms.disconnect(&handle, now + INVITE_TTL - Duration::from_secs(1));
-    assert_eq!(
+    rooms.disconnect(&handle, now + IDLE_TTL - Duration::from_secs(1));
+    assert!(
         rooms
-            .connect(&lease.code, lease.role, &lease.token, 2, now + INVITE_TTL)
-            .err(),
-        Some(Error::RoomExpired)
+            .connect(&lease.code, lease.role, &lease.token, 2, now + IDLE_TTL)
+            .is_ok()
     );
 }
 

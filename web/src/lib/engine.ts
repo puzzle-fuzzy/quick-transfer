@@ -14,7 +14,7 @@ export interface TransferFile extends FileInfo {
   recoverable?: boolean;
 }
 export interface TransferView {
-  phase: 'idle' | 'creating' | 'joining' | 'restoring' | 'reconnecting' | 'waiting' | 'connecting' | 'verifying' | 'ready' | 'transferring' | 'closed' | 'error';
+  phase: 'idle' | 'creating' | 'joining' | 'restoring' | 'reconnecting' | 'waiting' | 'waiting-peer' | 'connecting' | 'verifying' | 'ready' | 'transferring' | 'closed' | 'error';
   role: Role | null;
   code: string;
   expiresAt: number;
@@ -81,6 +81,7 @@ export class TransferEngine {
   private config = { stunUrls: [] as string[] };
   private lease: Lease | null = null;
   private paired = false;
+  private waitingForMember = false;
   private dialing = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectUntil = 0;
@@ -102,6 +103,7 @@ export class TransferEngine {
     syncRoomUrl(saved.lease.code);
     this.lease = saved.lease;
     this.paired = saved.paired ?? saved.lease.role === 'receiver';
+    this.waitingForMember = saved.waitingForMember ?? false;
     this.view = { ...initial(), role: saved.lease.role, code: saved.lease.code, expiresAt: saved.lease.expiresAt, phase: saved.closed ? 'closed' : 'restoring' };
     this.restoringFiles = true;
     if (saved.closed) this.restoration = this.restoreFiles(saved);
@@ -127,7 +129,7 @@ export class TransferEngine {
   }
   private saveRoom() {
     if (!this.lease || this.restoringFiles) return;
-    writeRoom({ version: 1, lease: this.lease, paired: this.paired, closed: this.view.phase === 'closed', savedAt: Date.now(), interrupted: this.view.phase === 'transferring' || this.view.incoming,
+    writeRoom({ version: 1, lease: this.lease, paired: this.paired, waitingForMember: this.waitingForMember, closed: this.view.phase === 'closed', savedAt: Date.now(), interrupted: this.view.phase === 'transferring' || this.view.incoming,
       files: this.view.files.map(file => ({ id: file.id, name: file.name, size: file.size,
         status: this.view.role === 'sender' ? 'pending' : (file.downloadUrl ? (file.status === 'download-requested' ? 'download-requested' : 'received') : 'failed'),
         ...(this.storageKeys.has(file.id) ? { storageKey: this.storageKeys.get(file.id) } : {}),
@@ -154,7 +156,7 @@ export class TransferEngine {
     }
     this.restoringFiles = false;
     if (generation !== this.generation) return;
-    this.update({ files, notice: saved.closed ? (files.some(file => file.downloadUrl) ? '房间已结束，已接收文件仍可保存。' : null) : saved.lease.role === 'sender' && files.length ? '房间已恢复，请重新选择要发送的文件。' : saved.interrupted ? '刷新前的传输已中断，未完成文件需要重新发送。' : null });
+    this.update({ files, notice: saved.closed ? (files.some(file => file.downloadUrl) ? '此会话已结束，已接收文件仍可保存。' : null) : saved.lease.role === 'sender' && files.length ? '房间已恢复，请重新选择要发送的文件。' : saved.interrupted ? '刷新前的传输已中断，未完成文件需要重新发送。' : null });
   }
   clearError = () => { this.update({ error: null, notice: null }); };
 
@@ -188,6 +190,7 @@ export class TransferEngine {
     if (['creating', 'joining', 'restoring', 'transferring'].includes(this.view.phase)) return;
     this.lease = null;
     this.paired = false;
+    this.waitingForMember = false;
     this.pendingRestore = null;
     this.restoringFiles = false;
     forgetRoom();
@@ -204,7 +207,7 @@ export class TransferEngine {
       syncRoomUrl(lease.code);
       this.reconnectUntil = Date.now() + 120_000;
       this.authRetryUntil = Date.now() + 5000;
-      this.update({ code: lease.code, expiresAt: lease.expiresAt, phase: role === 'sender' ? 'waiting' : 'connecting', mode: 'connecting' });
+      this.update({ role: lease.role, files: lease.role === 'sender' ? this.selectedRows() : [], code: lease.code, expiresAt: lease.expiresAt, phase: lease.role === 'sender' ? 'waiting' : 'connecting', mode: 'connecting' });
       await this.attachSocket(lease, generation);
     } catch (error) {
       if (generation !== this.generation) return;
@@ -278,6 +281,7 @@ export class TransferEngine {
     const resumed = this.paired;
     this.resetPeer(resumed ? (this.sourceNotice() ?? '连接已恢复，请重新核对两端校验码。') : null);
     this.paired = true;
+    this.waitingForMember = false;
     const generation = this.generation;
     const cipher = new SessionCipher();
     this.cipher = cipher;
@@ -306,7 +310,7 @@ export class TransferEngine {
           await this.restoreFiles(saved);
         }
         if (generation !== this.generation) return;
-        this.update({ phase: this.paired || this.view.role === 'receiver' ? 'reconnecting' : 'waiting', notice: this.sourceNotice() ?? this.view.notice, error: null });
+        this.update({ phase: this.waitingForMember ? 'waiting-peer' : this.paired || this.view.role === 'receiver' ? 'reconnecting' : 'waiting', notice: this.sourceNotice() ?? this.view.notice, error: null });
         break;
       }
       case 'pong': break;
@@ -321,7 +325,14 @@ export class TransferEngine {
         this.json({ type: 'manifest-ready' });
         break;
       case 'manifest-ready': this.manifestReady = true; this.wake(); break;
-      case 'peer-left': this.endRemote('对方已离开房间。'); break;
+      case 'peer-left':
+        this.paired = false;
+        this.waitingForMember = true;
+        this.resetPeer('对方已离开，房间仍保留，可以邀请新成员。');
+        this.update({ phase: 'waiting-peer', ...(this.view.role === 'sender' && this.selected.size ? { files: this.selectedRows() } : {}) });
+        break;
+      case 'room-closed': this.endRemote('房间已结束，已接收文件仍可保存。'); break;
+      case 'member-expired': this.endRemote('你的房间身份已过期，已接收文件仍可保存。其他在线成员可继续使用房间。'); break;
       case 'error': {
         const generation = this.generation;
         if (value.error === 'UNAUTHORIZED' && Date.now() < this.authRetryUntil) this.suspendConnection('正在等待原连接释放，恢复当前房间。');
@@ -655,7 +666,7 @@ export class TransferEngine {
   }
   downloadRequested = (fileId: string) => { this.file(fileId, { status: 'download-requested' }); };
   clearReceived = async () => {
-    if (this.view.role !== 'receiver' || !['ready', 'closed'].includes(this.view.phase)) return;
+    if (this.view.role !== 'receiver' || !['ready', 'closed', 'waiting-peer', 'reconnecting'].includes(this.view.phase)) return;
     const generation = this.generation;
     const operation = this.operation;
     await this.cleanResources();
@@ -720,6 +731,7 @@ export class TransferEngine {
     if (this.socket?.readyState === WebSocket.OPEN) this.json({ type: 'leave' });
     this.lease = null;
     this.paired = false;
+    this.waitingForMember = false;
     this.pendingRestore = null;
     this.restoringFiles = false;
     this.reconnectUntil = 0;
