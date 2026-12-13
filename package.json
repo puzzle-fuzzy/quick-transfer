@@ -13,6 +13,8 @@
     "test:server": "cargo test --workspace",
     "test": "bun run test:web && bun run test:server",
     "test:e2e": "bun web/e2e/run.ts",
+    "test:compat": "bun web/e2e/compatibility.ts",
+    "test:network": "bun web/e2e/network-smoke.ts",
     "verify": "bun run typecheck && bun run test:web && bun run build:web && cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"
   },
   "dependencies": {

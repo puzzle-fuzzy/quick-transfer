@@ -742,6 +742,14 @@ try {
     const receiverContext = await context(true, true);
     const sender = await senderContext.newPage();
     const receiver = await receiverContext.newPage();
+    let senderSockets = 0, senderPongs = 0;
+    sender.on("websocket", socket => {
+      if (new URL(socket.url()).pathname !== "/api/socket") return;
+      senderSockets++;
+      socket.on("framereceived", event => {
+        if (typeof event.payload === "string" && JSON.parse(event.payload).type === "pong") senderPongs++;
+      });
+    });
     try {
       await Promise.all([sender.goto(baseUrl), receiver.goto(baseUrl)]);
       await sender.getByTestId("file-input").setInputFiles([samples[0]]);
@@ -773,8 +781,12 @@ try {
       await expect(sender.getByTestId("send-files")).toBeEnabled();
       // 对方暂离时，本页仍正常连接服务端，手动重连不能额外占用第二条身份连接。
       await receiver.goto("about:blank");
+      await expect(sender.getByText("对方连接暂时中断，正在等待重新连接。")).toBeVisible();
+      const previousSockets = senderSockets, previousPongs = senderPongs;
       await sender.getByTestId("retry-connection").click();
-      await expect(sender.getByText(/本页连接正常/)).toBeVisible();
+      await expect.poll(() => senderPongs).toBeGreaterThan(previousPongs);
+      await expect(sender.getByText("对方连接暂时中断，正在等待重新连接。")).toBeVisible();
+      expect(senderSockets).toBe(previousSockets);
       await expect(sender.getByTestId("room-code-display")).toHaveText(originalCode);
       await expect(sender.getByRole("alert")).toHaveCount(0);
       await receiver.goto(baseUrl);
