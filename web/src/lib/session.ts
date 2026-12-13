@@ -1,4 +1,5 @@
 import { MAX_FILES, safeName, validFiles, type FileInfo, type Lease } from './protocol';
+import { validDeviceName } from './device-name';
 
 const KEY = 'quick-transfer.room.v1';
 const MAX_AGE = 86_400_000;
@@ -15,6 +16,8 @@ export interface SavedRoom {
   paired?: boolean;
   waitingForMember?: boolean;
   closed?: boolean;
+  localDeviceName?: string;
+  peerDeviceName?: string | null;
 }
 function tabStorage(): Storage | null {
   try { return typeof window === 'undefined' ? null : window.sessionStorage; }
@@ -46,6 +49,8 @@ export function readRoom(storage = tabStorage(), now = Date.now()): SavedRoom | 
       !Number.isSafeInteger(value.savedAt) || value.savedAt > now + 300_000 || now - value.savedAt > MAX_AGE ||
       (value.paired !== undefined && typeof value.paired !== 'boolean') || (value.closed !== undefined && typeof value.closed !== 'boolean') ||
       (value.waitingForMember !== undefined && typeof value.waitingForMember !== 'boolean') ||
+      (value.localDeviceName !== undefined && !validDeviceName(value.localDeviceName)) ||
+      (value.peerDeviceName !== undefined && value.peerDeviceName !== null && !validDeviceName(value.peerDeviceName)) ||
       typeof value.interrupted !== 'boolean' || !Array.isArray(value.files) || value.files.length > MAX_FILES ||
       (value.files.length > 0 && !validFiles(value.files)) || value.files.some(file =>
         !['pending', 'received', 'download-requested', 'failed'].includes(file.status) ||

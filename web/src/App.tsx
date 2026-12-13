@@ -453,6 +453,17 @@ export default function App() {
               </button>
             </div>
 
+            <dl className="room-devices" aria-label="临时设备名">
+              <div>
+                <dt>你</dt>
+                <dd data-testid="local-device-name">{view.localDeviceName}</dd>
+              </div>
+              <div>
+                <dt>对方</dt>
+                <dd data-testid="peer-device-name">{view.peerDeviceName ?? '等待对方加入'}</dd>
+              </div>
+            </dl>
+
             <div className="connection-status" role="status" aria-live="polite">
               {['waiting', 'connecting', 'restoring', 'reconnecting'].includes(view.phase) && <LoaderCircle className="spinner" size={15} aria-hidden="true" />}
               {view.phase === 'ready' && <Check size={15} aria-hidden="true" />}

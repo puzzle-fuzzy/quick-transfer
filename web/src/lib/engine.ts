@@ -1,5 +1,6 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { SessionCipher } from './crypto';
+import { newDeviceName, validDeviceName } from './device-name';
 import { CHUNK_SIZE, decoder, encoder, formatBytes, hex, id, MAX_FILES, MAX_FILE_SIZE, safeName, validFiles, type FileInfo, type Lease, type Role } from './protocol';
 import { cleanExpiredFiles, openSink, restoreStoredFile, type ReceiveSink } from './sink';
 import { forgetRoom, readRoom, writeRoom, type SavedRoom } from './session';
@@ -18,6 +19,8 @@ export interface TransferView {
   role: Role | null;
   code: string;
   expiresAt: number;
+  localDeviceName: string;
+  peerDeviceName: string | null;
   mode: null | 'connecting' | 'direct' | 'relay';
   files: TransferFile[];
   incoming: boolean;
@@ -31,7 +34,7 @@ interface ActiveFile {
   bytes: number;
   sinceAck: number;
 }
-const initial = (): TransferView => ({ phase: 'idle', role: null, code: '', expiresAt: 0, mode: null, files: [], incoming: false, error: null, notice: null });
+const initial = (): TransferView => ({ phase: 'idle', role: null, code: '', expiresAt: 0, localDeviceName: '', peerDeviceName: null, mode: null, files: [], incoming: false, error: null, notice: null });
 const messages: Record<string, string> = {
   INVALID_CODE: '请输入 8 位房间码。', ROOM_NOT_FOUND: '房间不存在或已结束，请核对房间码。',
   ROOM_EXPIRED: '房间已过期，请重新创建。', ROOM_FULL: '房间已有接收方，请创建新房间。',
@@ -103,7 +106,7 @@ export class TransferEngine {
     this.lease = saved.lease;
     this.paired = saved.paired ?? saved.lease.role === 'receiver';
     this.waitingForMember = saved.waitingForMember ?? false;
-    this.view = { ...initial(), role: saved.lease.role, code: saved.lease.code, expiresAt: saved.lease.expiresAt, phase: saved.closed ? 'closed' : 'restoring' };
+    this.view = { ...initial(), localDeviceName: saved.localDeviceName ?? newDeviceName(), peerDeviceName: saved.peerDeviceName ?? null, role: saved.lease.role, code: saved.lease.code, expiresAt: saved.lease.expiresAt, phase: saved.closed ? 'closed' : 'restoring' };
     this.restoringFiles = true;
     if (saved.closed) this.restoration = this.restoreFiles(saved);
     else {
@@ -128,7 +131,7 @@ export class TransferEngine {
   }
   private saveRoom() {
     if (!this.lease || this.restoringFiles) return;
-    writeRoom({ version: 1, lease: this.lease, paired: this.paired, waitingForMember: this.waitingForMember, closed: this.view.phase === 'closed', savedAt: Date.now(), interrupted: this.view.phase === 'transferring' || this.view.incoming,
+    writeRoom({ version: 1, lease: this.lease, localDeviceName: this.view.localDeviceName, peerDeviceName: this.view.peerDeviceName, paired: this.paired, waitingForMember: this.waitingForMember, closed: this.view.phase === 'closed', savedAt: Date.now(), interrupted: this.view.phase === 'transferring' || this.view.incoming,
       files: this.view.files.map(file => ({ id: file.id, name: file.name, size: file.size,
         status: this.view.role === 'sender' ? 'pending' : (file.downloadUrl ? (file.status === 'download-requested' ? 'download-requested' : 'received') : 'failed'),
         ...(this.storageKeys.has(file.id) ? { storageKey: this.storageKeys.get(file.id) } : {}),
@@ -195,7 +198,7 @@ export class TransferEngine {
     forgetRoom();
     this.disconnect(true);
     const generation = this.generation;
-    this.update({ ...initial(), phase: role === 'sender' ? 'creating' : 'joining', role, files: role === 'sender' ? this.selectedRows() : [] });
+    this.update({ ...initial(), localDeviceName: newDeviceName(), phase: role === 'sender' ? 'creating' : 'joining', role, files: role === 'sender' ? this.selectedRows() : [] });
     try {
       const configResponse = await fetch('/api/config', { cache: 'no-store' });
       if (!configResponse.ok) throw new Error('SERVER_BUSY');
@@ -274,7 +277,7 @@ export class TransferEngine {
     if (this.view.phase === 'transferring' || this.view.incoming) this.stopTransfer('对方刷新或断线，未完成文件需要重新发送。', true);
     else this.operation++;
     this.clearPeerTransport();
-    this.update({ phase: 'reconnecting', incoming: false, mode: null, notice });
+    this.update({ phase: 'reconnecting', incoming: false, peerDeviceName: null, mode: null, notice });
   }
   private async connectPeer() {
     const resumed = this.paired;
@@ -365,6 +368,7 @@ export class TransferEngine {
       this.keyReady = true;
       this.update({ phase: 'connecting' });
       await this.control({ type: 'key-ready' });
+      await this.control({ type: 'device', name: this.view.localDeviceName });
       if (generation !== this.generation || cipher !== this.cipher) return;
       this.refreshReady();
       await this.setupRtc();
@@ -511,6 +515,10 @@ export class TransferEngine {
     if (['accept', 'reject', 'file-start', 'file-ready', 'progress', 'file-end', 'complete', 'cancel'].includes(value.type as string) && value.batch !== this.batch) return;
     if (this.discarding && ['file-start', 'file-ready', 'file-end', 'progress', 'complete', 'accept'].includes(value.type as string)) return;
     switch (value.type) {
+      case 'device':
+        if (!validDeviceName(value.name)) throw new Error('INVALID_REQUEST');
+        this.update({ peerDeviceName: value.name });
+        break;
       case 'key-ready': this.peerKeyReady = true; this.refreshReady(); break;
       case 'mode':
         if (this.view.role !== 'receiver' || !['direct', 'relay'].includes(value.mode as string)) throw new Error('INVALID_REQUEST');

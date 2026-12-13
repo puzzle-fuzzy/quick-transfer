@@ -80,6 +80,11 @@ h2 { font-size: 17px; line-height: 1.5; font-weight: 600; }
 .room-code-line { display: flex; align-items: center; gap: 13px; flex-wrap: wrap; }
 .room-code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 26px; letter-spacing: .1em; line-height: 1.3; user-select: all; }
 .inline-note { font-size: 12px; color: var(--muted); margin-top: 8px; }
+.room-devices { margin: 0; padding: 15px 26px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); background: #fcfcfc; }
+.room-devices > div { min-width: 0; }
+.room-devices dt { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+.room-devices dd { margin: 0; font-size: 14px; font-weight: 500; line-height: 1.6; overflow-wrap: anywhere; }
+.room-devices + .connection-status { padding-top: 14px; }
 .connection-status { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; min-height: 38px; padding: 0 26px 17px; font-size: 13px; color: #666; }
 .connection-mode { margin-left: auto; color: #777; font-size: 12px; }
 .transfer-body { padding: 24px 26px; }
@@ -130,6 +135,7 @@ progress::-moz-progress-bar { background: #484848; border-radius: 3px; }
   .join-button { width: 100%; }
   .setup-actions > .button { width: 100%; }
   .room-header { padding: 20px 20px 15px; }
+  .room-devices { padding: 15px 20px; gap: 16px; }
   .room-code-line { gap: 5px; }
   .room-code { font-size: 23px; letter-spacing: .06em; }
   .connection-status { padding: 0 20px 16px; }
@@ -144,6 +150,7 @@ progress::-moz-progress-bar { background: #484848; border-radius: 3px; }
   .workspace { padding: 0 16px; }
   .send-setup, .receive-setup { padding: 18px; }
   .room-header { gap: 8px; padding: 18px 16px 14px; }
+  .room-devices { padding: 15px 16px; }
   .room-code { font-size: 21px; }
   .room-code-line { flex-direction: column; align-items: flex-start; gap: 4px; }
   .room-code-line > .button { margin-left: -8px; }

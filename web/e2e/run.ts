@@ -145,6 +145,10 @@ async function pair(forceRelay = false, mobileReceiver = false, files: string[] 
     await receiver.getByTestId("join-room").click();
   }
   await verifyAgain(sender, receiver);
+  const ownName = await sender.getByTestId("local-device-name").innerText();
+  const otherName = await receiver.getByTestId("local-device-name").innerText();
+  await expect(receiver.getByTestId("peer-device-name")).toHaveText(ownName);
+  await expect(sender.getByTestId("peer-device-name")).toHaveText(otherName);
   await expect(receiver).toHaveURL(address);
   if (linkEntry) {
     await expect(receiver.getByRole("heading", { name: "接收文件", exact: true })).toBeVisible();
