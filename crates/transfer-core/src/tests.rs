@@ -307,6 +307,58 @@ fn explicit_leave_releases_only_own_slot_and_preserves_the_other_member() {
 }
 
 #[test]
+fn encrypted_transfer_control_keeps_members_until_explicit_leave_and_empty_room_cleanup() {
+    let (mut rooms, sender, receiver, now) = paired();
+    admit(&mut rooms, &sender, &receiver, 3, now);
+    assert_eq!(rooms.binary(&sender, &packet(1, 1, 1), now), Ok(2));
+
+    // 取消等控制内容只有两端能解密；转发控制帧不能等同于成员 leave。
+    assert_eq!(rooms.binary(&sender, &packet(0, 2, 40), now), Ok(2));
+    assert_eq!(rooms.binary(&receiver, &packet(0, 1, 40), now), Ok(1));
+    assert!(rooms.touch(&sender, now).is_ok());
+    assert!(rooms.touch(&receiver, now).is_ok());
+    assert_eq!(
+        rooms.join(&sender.code, "third", now).err(),
+        Some(Error::RoomFull)
+    );
+
+    // 同房间重试使用新的声明；旧文件字节不能污染下一次传输。
+    rooms
+        .forward(
+            &sender,
+            &ClientEvent::Manifest {
+                files: vec![FileDeclaration {
+                    id: "00000000000000000000000000000002".to_owned(),
+                    size: 3,
+                }],
+            },
+            now,
+        )
+        .unwrap();
+    rooms
+        .forward(&receiver, &ClientEvent::ManifestReady, now)
+        .unwrap();
+    assert_eq!(
+        rooms.binary(&sender, &packet(1, 3, 1), now),
+        Err(Error::ProtocolError)
+    );
+    let mut next = packet(1, 3, 3).to_vec();
+    next[21] = 2;
+    assert_eq!(rooms.binary(&sender, &next.into(), now), Ok(2));
+
+    let notices = rooms.leave(&sender, now);
+    assert_eq!(notices.len(), 1);
+    assert!(matches!(notices[0].event, ServerEvent::PeerLeft));
+    assert!(rooms.touch(&receiver, now).is_ok());
+    assert!(rooms.join(&sender.code, "replacement", now).is_ok());
+    rooms.leave(&receiver, now);
+    assert_eq!(
+        rooms.join(&sender.code, "after-empty", now).err(),
+        Some(Error::RoomNotFound)
+    );
+}
+
+#[test]
 fn last_explicit_member_removes_room_even_if_another_identity_was_temporarily_reserved() {
     let (mut rooms, sender, receiver, now) = paired();
     rooms.disconnect(&receiver, now);
