@@ -35,7 +35,7 @@ function receiver(size = 0) {
   access.batch = "b".repeat(32);
   access.view = {
     ...engine.getSnapshot(), phase: "transferring", role: "receiver", code: "12345678",
-    verification: "123456", verified: true, peerVerified: true, mode: "relay",
+    mode: "relay",
     files: [{ id, name: "pending.bin", size, progress: 0, status: "pending" }],
   };
   access.control = mock(async () => {});

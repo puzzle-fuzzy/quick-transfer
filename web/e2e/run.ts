@@ -144,20 +144,13 @@ async function pair(forceRelay = false, mobileReceiver = false, files: string[] 
     await receiver.getByTestId("room-code").fill(roomCode);
     await receiver.getByTestId("join-room").click();
   }
-  const senderVerification = sender.getByTestId("verification-code");
-  const receiverVerification = receiver.getByTestId("verification-code");
-  await expect(senderVerification).toHaveText(/\d{6}/, { timeout: 20_000 });
-  await expect(receiverVerification).toHaveText(await senderVerification.innerText());
+  await verifyAgain(sender, receiver);
   await expect(receiver).toHaveURL(address);
   if (linkEntry) {
     await expect(receiver.getByRole("heading", { name: "接收文件", exact: true })).toBeVisible();
     await expect(receiver.getByTestId("file-input")).toHaveCount(0);
   }
   await screenshot(receiver, `${forceRelay ? "relay" : "direct"}-verification${mobileReceiver ? "-mobile" : ""}`);
-  await Promise.all([
-    sender.getByTestId("confirm-peer").click(),
-    receiver.getByTestId("confirm-peer").click(),
-  ]);
   await expect(sender.getByTestId("send-files")).toBeEnabled({ timeout: 20_000 });
   await expect(sender.getByTestId("connection-mode")).toHaveText(forceRelay ? "加密中转" : "直连");
   await expect(receiver.getByTestId("connection-mode")).toHaveText(forceRelay ? "加密中转" : "直连");
@@ -175,17 +168,10 @@ async function reloadRoom(page: Page) {
 }
 
 async function verifyAgain(sender: Page, receiver: Page) {
-  const senderVerification = sender.getByTestId("verification-code");
-  const receiverVerification = receiver.getByTestId("verification-code");
-  await expect(senderVerification).toHaveText(/\d{6}/, { timeout: 20_000 });
-  await expect(receiverVerification).toHaveText(await senderVerification.innerText());
-  await Promise.all([
-    sender.getByTestId("confirm-peer").click(),
-    receiver.getByTestId("confirm-peer").click(),
-  ]);
   for (const page of [sender, receiver]) {
+    await expect(page.getByText("可以传输文件", { exact: true })).toBeVisible({ timeout: 20_000 });
     await expect(page.getByTestId("confirm-peer")).toHaveCount(0);
-    await expect(page.getByText("连接已恢复，请重新核对两端校验码。", { exact: true })).toHaveCount(0);
+    await expect(page.getByTestId("verification-code")).toHaveCount(0);
   }
 }
 

@@ -14,13 +14,10 @@ export interface TransferFile extends FileInfo {
   recoverable?: boolean;
 }
 export interface TransferView {
-  phase: 'idle' | 'creating' | 'joining' | 'restoring' | 'reconnecting' | 'waiting' | 'waiting-peer' | 'connecting' | 'verifying' | 'ready' | 'transferring' | 'closed' | 'error';
+  phase: 'idle' | 'creating' | 'joining' | 'restoring' | 'reconnecting' | 'waiting' | 'waiting-peer' | 'connecting' | 'ready' | 'transferring' | 'closed' | 'error';
   role: Role | null;
   code: string;
   expiresAt: number;
-  verification: string;
-  verified: boolean;
-  peerVerified: boolean;
   mode: null | 'connecting' | 'direct' | 'relay';
   files: TransferFile[];
   incoming: boolean;
@@ -34,7 +31,7 @@ interface ActiveFile {
   bytes: number;
   sinceAck: number;
 }
-const initial = (): TransferView => ({ phase: 'idle', role: null, code: '', expiresAt: 0, verification: '', verified: false, peerVerified: false, mode: null, files: [], incoming: false, error: null, notice: null });
+const initial = (): TransferView => ({ phase: 'idle', role: null, code: '', expiresAt: 0, mode: null, files: [], incoming: false, error: null, notice: null });
 const messages: Record<string, string> = {
   INVALID_CODE: '请输入 8 位房间码。', ROOM_NOT_FOUND: '房间不存在或已结束，请核对房间码。',
   ROOM_EXPIRED: '房间已过期，请重新创建。', ROOM_FULL: '房间已有接收方，请创建新房间。',
@@ -65,6 +62,8 @@ export class TransferEngine {
   private generation = 0;
   private input: Promise<void> = Promise.resolve();
   private output: Promise<void> = Promise.resolve();
+  private keyReady = false;
+  private peerKeyReady = false;
   private accepted = false;
   private rejected = false;
   private manifestReady = false;
@@ -265,7 +264,7 @@ export class TransferEngine {
     if (!this.lease || this.view.phase === 'closed') return;
     this.stopTransfer(notice, this.view.phase === 'transferring');
     this.disconnect(false);
-    this.update({ phase: 'reconnecting', incoming: false, verification: '', verified: false, peerVerified: false, mode: null, notice, error: null });
+    this.update({ phase: 'reconnecting', incoming: false, mode: null, notice, error: null });
     if (!this.reconnectUntil) { this.reconnectUntil = Date.now() + 120_000; this.authRetryUntil = Date.now() + 5000; }
     if (Date.now() >= this.reconnectUntil) { this.endRemote('重连已超时，房间可能已经结束，请重新开始。'); return; }
     const delay = Math.min(400 * 2 ** this.retryCount++, 5000);
@@ -275,11 +274,11 @@ export class TransferEngine {
     if (this.view.phase === 'transferring' || this.view.incoming) this.stopTransfer('对方刷新或断线，未完成文件需要重新发送。', true);
     else this.operation++;
     this.clearPeerTransport();
-    this.update({ phase: 'reconnecting', incoming: false, verification: '', verified: false, peerVerified: false, mode: null, notice });
+    this.update({ phase: 'reconnecting', incoming: false, mode: null, notice });
   }
   private async connectPeer() {
     const resumed = this.paired;
-    this.resetPeer(resumed ? (this.sourceNotice() ?? '连接已恢复，请重新核对两端校验码。') : null);
+    this.resetPeer(resumed ? (this.sourceNotice() ?? '连接已恢复。') : null);
     this.paired = true;
     this.waitingForMember = false;
     const generation = this.generation;
@@ -361,9 +360,13 @@ export class TransferEngine {
       if (typeof data.publicKey !== 'string' || !this.cipher || !this.view.role) throw new Error('INVALID_KEY');
       const generation = this.generation;
       const cipher = this.cipher;
-      const verification = await cipher.connect(data.publicKey, this.view.code, this.view.role);
+      await cipher.connect(data.publicKey, this.view.code, this.view.role);
       if (generation !== this.generation || cipher !== this.cipher) { cipher.destroy(); return; }
-      this.update({ verification, phase: 'verifying' });
+      this.keyReady = true;
+      this.update({ phase: 'connecting' });
+      await this.control({ type: 'key-ready' });
+      if (generation !== this.generation || cipher !== this.cipher) return;
+      this.refreshReady();
       await this.setupRtc();
     } else if (data.kind === 'description') {
       const pc = this.pc;
@@ -440,17 +443,11 @@ export class TransferEngine {
     } catch (error) { if (this.socket && generation === this.generation && cipher === this.cipher) this.fail(error); }
   }
   private refreshReady() {
-    if (this.view.verified && this.view.peerVerified && ['direct', 'relay'].includes(this.view.mode ?? '') && this.view.phase !== 'transferring') {
-      const obsolete = ['连接已恢复，请重新核对两端校验码。', '对方连接暂时中断，正在等待重新连接。', '本页连接正常，正在等待对方重新连接。'];
+    if (this.keyReady && this.peerKeyReady && ['direct', 'relay'].includes(this.view.mode ?? '') && this.view.phase !== 'transferring') {
+      const obsolete = ['连接已恢复。', '对方连接暂时中断，正在等待重新连接。', '本页连接正常，正在等待对方重新连接。'];
       this.update({ phase: 'ready', notice: this.sourceNotice() ?? (obsolete.includes(this.view.notice ?? '') ? null : this.view.notice) });
     }
   }
-  confirmVerification = () => {
-    if (!this.view.verification || this.view.verified) return;
-    this.update({ verified: true });
-    const cipher = this.cipher;
-    void this.control({ type: 'verified' }).then(() => { if (cipher === this.cipher) this.refreshReady(); }).catch(error => { if (cipher === this.cipher) this.fail(error); });
-  };
   private frame(kind: 0 | 1, fileId: string, data: Uint8Array<ArrayBuffer>, direct = false): Promise<void> {
     const generation = this.generation;
     const cipher = this.cipher;
@@ -514,7 +511,7 @@ export class TransferEngine {
     if (['accept', 'reject', 'file-start', 'file-ready', 'progress', 'file-end', 'complete', 'cancel'].includes(value.type as string) && value.batch !== this.batch) return;
     if (this.discarding && ['file-start', 'file-ready', 'file-end', 'progress', 'complete', 'accept'].includes(value.type as string)) return;
     switch (value.type) {
-      case 'verified': this.update({ peerVerified: true }); this.refreshReady(); break;
+      case 'key-ready': this.peerKeyReady = true; this.refreshReady(); break;
       case 'mode':
         if (this.view.role !== 'receiver' || !['direct', 'relay'].includes(value.mode as string)) throw new Error('INVALID_REQUEST');
         this.update({ mode: value.mode as 'direct' | 'relay' });
@@ -524,7 +521,7 @@ export class TransferEngine {
       case 'offer': {
         const generation = this.generation;
         const operation = this.operation;
-        if (this.view.role !== 'receiver' || !this.view.verified || !this.view.peerVerified || !validFiles(value.files)) throw new Error('INVALID_REQUEST');
+        if (this.view.role !== 'receiver' || !this.keyReady || !this.peerKeyReady || !validFiles(value.files)) throw new Error('INVALID_REQUEST');
         if (this.active || this.view.phase === 'transferring' || this.view.incoming) throw new Error('INVALID_REQUEST');
         const files = value.files;
         if (typeof value.batch !== 'string' || !/^[a-f0-9]{32}$/.test(value.batch) || files.some(file => this.retired.has(file.id))) throw new Error('INVALID_REQUEST');
@@ -635,7 +632,7 @@ export class TransferEngine {
     }
   };
   accept = async () => {
-    if (!this.view.incoming || !this.view.verified || !this.view.peerVerified) return;
+    if (!this.view.incoming || !this.keyReady || !this.peerKeyReady) return;
     if (typeof navigator.storage?.getDirectory !== 'function' && this.view.files.reduce((sum, file) => sum + file.size, 0) > MAX_FILE_SIZE) {
       this.update({ error: '此浏览器使用内存接收，请将每批总量控制在 300 MB 内，或使用支持浏览器文件存储的浏览器。' });
       return;
@@ -662,7 +659,7 @@ export class TransferEngine {
     for (const file of this.view.files) this.retired.add(file.id);
     while (this.retired.size > 1024) this.retired.delete(this.retired.values().next().value!);
     if (this.active) { void this.active.sink.abort(); this.active = null; }
-    this.update({ phase: this.view.verification ? 'ready' : this.view.phase, incoming: false, notice, files: this.view.files.map(file => ['pending', 'sending', 'receiving'].includes(file.status) ? { ...file, status: failed ? 'failed' : 'cancelled', ...(failed ? { error: notice } : {}) } : file) });
+    this.update({ phase: this.keyReady && this.peerKeyReady ? 'ready' : this.view.phase, incoming: false, notice, files: this.view.files.map(file => ['pending', 'sending', 'receiving'].includes(file.status) ? { ...file, status: failed ? 'failed' : 'cancelled', ...(failed ? { error: notice } : {}) } : file) });
   }
   downloadRequested = (fileId: string) => { this.file(fileId, { status: 'download-requested' }); };
   clearReceived = async () => {
@@ -693,7 +690,7 @@ export class TransferEngine {
   private endRemote(notice: string) {
     this.stopTransfer(notice);
     this.disconnect(false);
-    this.update({ phase: 'closed', incoming: false, notice, mode: null, verified: false, peerVerified: false });
+    this.update({ phase: 'closed', incoming: false, notice, mode: null });
   }
   private async cleanResources() {
     const tasks = [...this.resources.values()];
@@ -708,6 +705,7 @@ export class TransferEngine {
     this.pc?.close(); this.pc = null;
     if (channel) { channel.onclose = null; channel.onmessage = null; channel.onopen = null; channel.onerror = null; channel.close(); }
     this.cipher?.destroy(); this.cipher = null;
+    this.keyReady = false; this.peerKeyReady = false;
     this.candidates = [];
     this.discarding = false; this.batch = ''; this.retired.clear();
     if (this.active) { void this.active.sink.abort(); this.active = null; }

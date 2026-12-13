@@ -112,7 +112,6 @@ function phaseText(view: TransferView) {
     case 'waiting': return '等待对方输入房间码';
     case 'waiting-peer': return '等待新成员加入';
     case 'connecting': return '正在连接对方';
-    case 'verifying': return '等待双方核对校验码';
     case 'ready': return '可以传输文件';
     case 'transferring': return view.incoming ? '收到文件，请确认接收' : '正在传输文件';
     case 'closed': return '已离开房间';
@@ -187,10 +186,9 @@ export default function App() {
   const ended = view.phase === 'closed' || view.phase === 'error';
   const canSelect = !busy && !transferring && (!hasRoom || (view.role !== 'receiver' && !ended));
   const needsReselect = view.files.some((file) => file.status === 'reselect');
-  const canSend = view.phase === 'ready' && view.verified && view.peerVerified && view.files.length > 0 && !needsReselect;
+  const canSend = view.phase === 'ready' && view.files.length > 0 && !needsReselect;
   const hasRetry = view.files.some((file) => ['failed', 'cancelled', 'rejected'].includes(file.status));
   const totalBytes = view.files.reduce((total, file) => total + file.size, 0);
-  const needsVerification = hasRoom && Boolean(view.verification) && !ended && !['restoring', 'reconnecting'].includes(view.phase);
   const hasReceivedFiles = view.role === 'receiver' && view.files.some((file) => file.downloadUrl);
   const hasVolatileFiles = view.role === 'receiver' && view.files.some((file) => file.downloadUrl && !file.recoverable);
   const canRetryConnection = hasRoom && ['reconnecting', 'error'].includes(view.phase);
@@ -462,28 +460,6 @@ export default function App() {
               {view.mode === 'direct' && <span className="connection-mode" data-testid="connection-mode">直连</span>}
               {view.mode === 'relay' && <span className="connection-mode" data-testid="connection-mode">加密中转</span>}
             </div>
-
-            {needsVerification && (!view.verified || !view.peerVerified) && (
-              <section className="verification" aria-labelledby="verification-heading">
-                <div className="verification-content">
-                  <h2 id="verification-heading">核对两端校验码</h2>
-                  <span className="verification-code" data-testid="verification-code">{view.verification}</span>
-                </div>
-                <div className="verification-action">
-                  <button
-                    className={`button ${view.verified ? 'button-secondary' : 'button-primary'}`}
-                    type="button"
-                    data-testid="confirm-peer"
-                    disabled={view.verified}
-                    onClick={() => engine.confirmVerification()}
-                  >
-                    {view.verified ? <Check size={16} aria-hidden="true" /> : null}
-                    {view.verified ? '已确认一致' : '核对一致'}
-                  </button>
-                  {view.verified && !view.peerVerified && <span className="muted">等待对方确认</span>}
-                </div>
-              </section>
-            )}
 
             <div className="transfer-body">
               <div className="section-heading">

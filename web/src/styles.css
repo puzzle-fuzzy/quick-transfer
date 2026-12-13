@@ -82,10 +82,6 @@ h2 { font-size: 17px; line-height: 1.5; font-weight: 600; }
 .inline-note { font-size: 12px; color: var(--muted); margin-top: 8px; }
 .connection-status { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; min-height: 38px; padding: 0 26px 17px; font-size: 13px; color: #666; }
 .connection-mode { margin-left: auto; color: #777; font-size: 12px; }
-.verification { padding: 18px 26px; display: flex; align-items: center; justify-content: space-between; gap: 20px; flex-wrap: wrap; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); background: #f7f7f7; }
-.verification h2 { font-size: 13px; font-weight: 500; color: #666; margin-bottom: 6px; }
-.verification-code { font-size: 23px; line-height: 1.4; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .13em; }
-.verification-action { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .transfer-body { padding: 24px 26px; }
 .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 16px; }
 .files-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 2px 0 10px; }
@@ -137,9 +133,6 @@ progress::-moz-progress-bar { background: #484848; border-radius: 3px; }
   .room-code-line { gap: 5px; }
   .room-code { font-size: 23px; letter-spacing: .06em; }
   .connection-status { padding: 0 20px 16px; }
-  .verification { padding: 18px 20px; gap: 16px; }
-  .verification-action { gap: 8px; }
-  .verification-action .muted { font-size: 12px; }
   .transfer-body { padding: 20px; }
   .transfer-actions { padding: 16px 20px; }
   .section-heading { flex-wrap: wrap; gap: 5px; }
@@ -155,7 +148,6 @@ progress::-moz-progress-bar { background: #484848; border-radius: 3px; }
   .room-code-line { flex-direction: column; align-items: flex-start; gap: 4px; }
   .room-code-line > .button { margin-left: -8px; }
   .connection-status { padding-left: 16px; padding-right: 16px; }
-  .verification { padding: 16px; }
   .transfer-body { padding: 18px 16px; }
   .transfer-actions { padding: 16px; }
   .file-row { grid-template-columns: 20px minmax(0, 1fr); gap: 9px; }
