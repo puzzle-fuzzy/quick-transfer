@@ -109,7 +109,7 @@ async function screenshot(page: Page, name: string) {
   await page.screenshot({ path: join(artifactDirectory, `${name}.png`), fullPage: true });
 }
 
-async function pair(forceRelay = false, mobileReceiver = false, files: string[] | typeof samples = samples, slowReceiver = false) {
+async function pair(forceRelay = false, mobileReceiver = false, files: string[] | typeof samples = samples, slowReceiver = false, linkEntry = false) {
   const senderContext = await context(forceRelay);
   const receiverContext = await context(forceRelay, mobileReceiver);
   if (slowReceiver) {
@@ -132,12 +132,27 @@ async function pair(forceRelay = false, mobileReceiver = false, files: string[] 
   await sender.getByTestId("create-room").click();
   const code = sender.getByTestId("room-code-display");
   await expect(code).toHaveText(/\d{8}/);
-  await receiver.getByTestId("room-code").fill((await code.innerText()).replaceAll(/\s/g, ""));
-  await receiver.getByTestId("join-room").click();
+  const roomCode = (await code.innerText()).replaceAll(/\s/g, "");
+  const address = new URL(`/#/room/${roomCode}`, baseUrl).href;
+  await expect(sender).toHaveURL(address);
+  if (linkEntry) {
+    await senderContext.grantPermissions(["clipboard-read", "clipboard-write"], { origin: baseUrl });
+    await sender.getByTestId("copy-room-link").click();
+    expect(await sender.evaluate(() => navigator.clipboard.readText())).toBe(address);
+    await receiver.goto(address);
+  } else {
+    await receiver.getByTestId("room-code").fill(roomCode);
+    await receiver.getByTestId("join-room").click();
+  }
   const senderVerification = sender.getByTestId("verification-code");
   const receiverVerification = receiver.getByTestId("verification-code");
   await expect(senderVerification).toHaveText(/\d{6}/, { timeout: 20_000 });
   await expect(receiverVerification).toHaveText(await senderVerification.innerText());
+  await expect(receiver).toHaveURL(address);
+  if (linkEntry) {
+    await expect(receiver.getByRole("heading", { name: "接收文件", exact: true })).toBeVisible();
+    await expect(receiver.getByTestId("file-input")).toHaveCount(0);
+  }
   await screenshot(receiver, `${forceRelay ? "relay" : "direct"}-verification${mobileReceiver ? "-mobile" : ""}`);
   await Promise.all([
     sender.getByTestId("confirm-peer").click(),
@@ -187,7 +202,8 @@ async function saveAndCheck(page: Page, name: string, expected: Buffer, target: 
 }
 
 async function transfer(forceRelay: boolean, mobileReceiver: boolean) {
-  const paired = await pair(forceRelay, mobileReceiver);
+  const linkEntry = forceRelay && mobileReceiver;
+  const paired = await pair(forceRelay, mobileReceiver, samples, false, linkEntry);
   const { sender, receiver } = paired;
   try {
     await sender.getByTestId("send-files").click();
@@ -196,6 +212,39 @@ async function transfer(forceRelay: boolean, mobileReceiver: boolean) {
     await receiver.getByTestId("accept-transfer").click();
     await expect(receiver.locator("a[download]")).toHaveCount(samples.length, { timeout: 45_000 });
     await expect(receiver.getByText("已接收", { exact: true }).first()).toBeVisible();
+    if (linkEntry) {
+      const originalCode = (await receiver.getByTestId("room-code-display").innerText()).replaceAll(/\s/g, "");
+      const originalAddress = new URL(`/#/room/${originalCode}`, baseUrl).href;
+      const otherCode = originalCode === "87654321" ? "12345678" : "87654321";
+      const otherAddress = new URL(`/#/room/${otherCode}`, baseUrl).href;
+      await receiver.evaluate((hash) => { location.hash = hash; }, `/room/${otherCode}`);
+      await expect(receiver).toHaveURL(originalAddress);
+      await expect(receiver.getByTestId("room-navigation-note")).toContainText("当前仍在房间");
+      const newTabLink = receiver.getByTestId("open-room-link");
+      await expect(newTabLink).toHaveAttribute("href", otherAddress);
+      await expect(newTabLink).toHaveAttribute("target", "_blank");
+      await expect(newTabLink).toHaveAttribute("rel", /noopener/);
+      await expect(receiver.locator("a[download]")).toHaveCount(samples.length);
+      await receiver.getByRole("button", { name: "关闭房间导航提示", exact: true }).click();
+      await receiver.evaluate(() => { location.hash = ""; });
+      await expect(receiver).toHaveURL(originalAddress);
+      await expect(receiver.getByTestId("room-navigation-note")).toContainText("先离开当前房间");
+      await receiver.getByRole("button", { name: "关闭房间导航提示", exact: true }).click();
+      await receiver.evaluate(() => { location.hash = "/room/invalid"; });
+      await expect(receiver).toHaveURL(originalAddress);
+      await expect(receiver.getByRole("alert")).toContainText("已保留当前房间");
+      await expect(receiver.locator("a[download]")).toHaveCount(samples.length);
+      await receiver.getByRole("button", { name: "关闭错误提示", exact: true }).click();
+      // 外部链接 B 以整页进入且标签页已有 A 的身份，恢复 A 并保留显式导航提示。
+      await receiver.evaluate((address) => { history.replaceState(null, "", address); }, otherAddress);
+      await reloadRoom(receiver);
+      await expect(receiver).toHaveURL(originalAddress);
+      await expect(receiver.getByTestId("room-navigation-note")).toBeVisible();
+      await expect(receiver.locator("a[download]")).toHaveCount(samples.length);
+      await verifyAgain(sender, receiver);
+      await receiver.getByRole("button", { name: "关闭房间导航提示", exact: true }).click();
+      await screenshot(receiver, "room-url-navigation-retains-files-mobile");
+    }
     const mode = forceRelay ? "relay" : "direct";
     const downloadDirectory = join(artifactDirectory, `${mode}-downloads`);
     mkdirSync(downloadDirectory, { recursive: true });
@@ -215,6 +264,7 @@ async function transfer(forceRelay: boolean, mobileReceiver: boolean) {
     // 不能仅凭按钮点击向另一端声称系统已完成落盘。
     await expect(receiver.getByText("已请求保存", { exact: true }).first()).toBeVisible();
     await sender.getByTestId("leave-room").click();
+    await expect(sender).toHaveURL(new URL("/", baseUrl).href);
     await expect(receiver.getByText("房间已结束", { exact: true })).toBeVisible();
     await expect(receiver.locator("a[download]")).toHaveCount(samples.length);
     const afterClose = receiver.waitForEvent("download");
@@ -223,6 +273,15 @@ async function transfer(forceRelay: boolean, mobileReceiver: boolean) {
     const afterClosePath = join(downloadDirectory, "after-peer-left.txt");
     await savedAfterClose.saveAs(afterClosePath);
     expect(digest(readFileSync(afterClosePath))).toBe(digest(samples[0].buffer));
+    if (linkEntry) {
+      const oldAddress = receiver.url();
+      await sender.goto(oldAddress);
+      await expect(sender.getByRole("alert")).toContainText(/不存在|已结束|过期/);
+      await expect(sender.getByTestId("room-code-display")).toHaveCount(0);
+      await reloadRoom(sender);
+      await expect(sender.getByRole("alert")).toContainText(/不存在|已结束|过期/);
+      await expect(sender.getByTestId("room-code-display")).toHaveCount(0);
+    }
   } finally {
     await paired.senderContext.close();
     await paired.receiverContext.close();
@@ -326,10 +385,15 @@ try {
     await page.getByTestId("join-room").click();
     await expect(page.getByRole("alert")).toContainText(/房间|无效|过期|不存在/);
     await screenshot(page, "invalid-room");
+    await page.goto(new URL("/#/room/invalid", baseUrl).href);
+    await expect(page.getByRole("alert")).toContainText("房间链接无效");
+    await expect(page.getByTestId("room-code-display")).toHaveCount(0);
+    await expect(page.getByTestId("create-room")).toBeVisible();
+    await screenshot(page, "invalid-room-url");
     await layoutContext.close();
   });
   await check("WebRTC 直连多文件、空文件与逐文件下载摘要", () => transfer(false, false));
-  await check("强制加密中转与手机尺寸多文件下载摘要", () => transfer(true, true));
+  await check("房间网址分享进入、导航保护与手机加密中转下载摘要", () => transfer(true, true));
   await check("16 MiB 文件通过直连背压与接收确认后摘要一致", () => largeTransfer(16 * 1024 * 1024, false));
   await check("恰好300 MB文件通过加密中转后摘要一致", () => largeTransfer(300_000_000, true));
 

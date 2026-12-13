@@ -3,6 +3,7 @@ import { SessionCipher } from './crypto';
 import { CHUNK_SIZE, decoder, encoder, formatBytes, hex, id, MAX_FILES, MAX_FILE_SIZE, safeName, validFiles, type FileInfo, type Lease, type Role } from './protocol';
 import { cleanExpiredFiles, openSink, restoreStoredFile, type ReceiveSink } from './sink';
 import { forgetRoom, readRoom, writeRoom, type SavedRoom } from './session';
+import { readRoomRoute, syncRoomUrl } from './room-url';
 export { formatBytes };
 
 export interface TransferFile extends FileInfo {
@@ -92,7 +93,13 @@ export class TransferEngine {
   constructor() {
     void cleanExpiredFiles();
     const saved = readRoom();
-    if (!saved) return;
+    if (!saved) {
+      const route = readRoomRoute();
+      if (route.kind === 'room') queueMicrotask(() => { void this.joinRoom(route.code); });
+      else if (route.kind === 'invalid') this.view = { ...initial(), error: '房间链接无效，请检查网址或输入 8 位房间码。' };
+      return;
+    }
+    syncRoomUrl(saved.lease.code);
     this.lease = saved.lease;
     this.paired = saved.paired ?? saved.lease.role === 'receiver';
     this.view = { ...initial(), role: saved.lease.role, code: saved.lease.code, expiresAt: saved.lease.expiresAt, phase: saved.closed ? 'closed' : 'restoring' };
@@ -194,6 +201,7 @@ export class TransferEngine {
       const lease = await this.request(role === 'sender' ? '/api/rooms' : '/api/rooms/join', role === 'sender' ? {} : { code });
       if (generation !== this.generation) return;
       this.lease = lease;
+      syncRoomUrl(lease.code);
       this.reconnectUntil = Date.now() + 120_000;
       this.authRetryUntil = Date.now() + 5000;
       this.update({ code: lease.code, expiresAt: lease.expiresAt, phase: role === 'sender' ? 'waiting' : 'connecting', mode: 'connecting' });
@@ -716,6 +724,7 @@ export class TransferEngine {
     this.restoringFiles = false;
     this.reconnectUntil = 0;
     forgetRoom();
+    syncRoomUrl(null);
     this.disconnect(true);
     this.update({ ...initial(), files: this.selectedRows() });
   };

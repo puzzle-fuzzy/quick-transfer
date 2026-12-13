@@ -6,6 +6,7 @@ import {
   Copy,
   File as FileIcon,
   LoaderCircle,
+  Link as LinkIcon,
   Upload,
   X,
 } from 'lucide-react';
@@ -20,6 +21,7 @@ import {
   useSyncExternalStore,
 } from 'react';
 import { TransferEngine, formatBytes, type TransferView } from './lib/engine';
+import { readRoomRoute, roomUrl, syncRoomUrl, type RoomRoute } from './lib/room-url';
 
 type TransferFile = TransferView['files'][number];
 
@@ -119,12 +121,16 @@ function phaseText(view: TransferView) {
 }
 
 export default function App() {
+  const [entryRoute] = useState(() => readRoomRoute());
   const engine = useMemo(() => new TransferEngine(), []);
   const view = useSyncExternalStore(engine.subscribe, engine.getSnapshot);
-  const [joinCode, setJoinCode] = useState('');
+  const [joinCode, setJoinCode] = useState(entryRoute.kind === 'room' ? entryRoute.code : '');
   const [dragging, setDragging] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
   const [copyError, setCopyError] = useState('');
+  const [navigationTarget, setNavigationTarget] = useState<string | null>(null);
+  const [navigationError, setNavigationError] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<'end' | 'clear' | null>(null);
   const [clearing, setClearing] = useState(false);
   const [dialogError, setDialogError] = useState('');
@@ -135,14 +141,37 @@ export default function App() {
 
   useEffect(() => () => engine.dispose(), [engine]);
   useEffect(() => {
-    if (!copied) return;
-    const timeout = window.setTimeout(() => setCopied(false), 2000);
+    if (!copied && !copiedLink) return;
+    const timeout = window.setTimeout(() => { setCopied(false); setCopiedLink(false); }, 2000);
     return () => window.clearTimeout(timeout);
-  }, [copied]);
+  }, [copied, copiedLink]);
   useEffect(() => {
     setCopied(false);
+    setCopiedLink(false);
     setCopyError('');
+    if (!view.code) { setNavigationTarget(null); setNavigationError(null); }
   }, [view.code]);
+  useEffect(() => {
+    function navigate(route: RoomRoute) {
+      const current = engine.getSnapshot();
+      if (current.code && current.role) {
+        if (route.kind === 'room' && route.code === current.code) return;
+        syncRoomUrl(current.code);
+        if (route.kind === 'invalid') setNavigationError('房间链接无效，已保留当前房间。');
+        else { setNavigationTarget(route.kind === 'room' ? route.code : ''); setNavigationError(null); }
+        return;
+      }
+      if (route.kind === 'invalid') { setNavigationError('房间链接无效，请检查网址或输入 8 位房间码。'); return; }
+      if (route.kind === 'room') { setJoinCode(route.code); void engine.joinRoom(route.code); }
+    }
+    // 构造器先恢复已有身份；保留用户打开的另一个链接，不能静默吞掉切房意图。
+    const current = engine.getSnapshot();
+    if (current.code && (entryRoute.kind === 'invalid' || (entryRoute.kind === 'room' && entryRoute.code !== current.code))) navigate(entryRoute);
+    const onNavigation = () => navigate(readRoomRoute());
+    window.addEventListener('hashchange', onNavigation);
+    window.addEventListener('popstate', onNavigation);
+    return () => { window.removeEventListener('hashchange', onNavigation); window.removeEventListener('popstate', onNavigation); };
+  }, [engine, entryRoute]);
   useEffect(() => {
     if (view.phase !== 'waiting') return;
     setNow(Date.now());
@@ -215,10 +244,18 @@ export default function App() {
     try {
       await navigator.clipboard.writeText(view.code);
       setCopied(true);
+      setCopiedLink(false);
       setCopyError('');
     } catch {
       setCopyError('未能复制，请手动选择房间码。');
     }
+  }
+
+  async function copyLink() {
+    try {
+      await navigator.clipboard.writeText(roomUrl(view.code, location.href));
+      setCopiedLink(true); setCopied(false); setCopyError('');
+    } catch { setCopyError('未能复制链接，可从地址栏手动复制。'); }
   }
 
   function leave() {
@@ -325,13 +362,19 @@ export default function App() {
           <p>单个文件最多 300 MB，传输时双方保持网页打开。</p>
         </div>
 
-        {view.error && (
+        {(navigationError || view.error) && (
           <div className="message message-error" role="alert">
             <CircleAlert size={18} aria-hidden="true" />
-            <span>{view.error}</span>
-            <button className="icon-button" type="button" aria-label="关闭错误提示" onClick={() => engine.clearError()}>
+            <span>{navigationError || view.error}</span>
+            <button className="icon-button" type="button" aria-label="关闭错误提示" onClick={() => { setNavigationError(null); engine.clearError(); }}>
               <X size={17} aria-hidden="true" />
             </button>
+          </div>
+        )}
+        {navigationTarget !== null && hasRoom && (
+          <div className="message message-notice" role="status" data-testid="room-navigation-note">
+            <span>当前仍在房间 {view.code}。请先离开当前房间{navigationTarget ? <>，或<a href={roomUrl(navigationTarget, location.href)} target="_blank" rel="noopener noreferrer" data-testid="open-room-link">在新标签页打开房间 {navigationTarget}</a></> : '再返回首页'}。</span>
+            <button className="icon-button" type="button" aria-label="关闭房间导航提示" onClick={() => setNavigationTarget(null)}><X size={17} aria-hidden="true" /></button>
           </div>
         )}
         {view.notice && view.notice !== '等待对方接收。' && <p className="message message-notice" role="status">{view.notice}</p>}
@@ -401,6 +444,10 @@ export default function App() {
                   >
                     {copied ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
                     {copied ? '已复制' : '复制'}
+                  </button>
+                  <button className="button button-small button-quiet" type="button" data-testid="copy-room-link" onClick={() => void copyLink()} aria-label={copiedLink ? '已复制房间链接' : '复制房间链接'}>
+                    {copiedLink ? <Check size={15} aria-hidden="true" /> : <LinkIcon size={15} aria-hidden="true" />}
+                    {copiedLink ? '已复制链接' : '复制链接'}
                   </button>
                 </div>
                 {copyError && <p className="inline-note" role="status">{copyError}</p>}
