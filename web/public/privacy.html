@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <title>隐私说明 · quick-transfer</title>
+  <style>
+    :root { color-scheme: light; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; color: #202020; background: #fafafa; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { max-width: 720px; margin: 40px auto; padding: 0 24px; }
+    a { color: inherit; text-underline-offset: 3px; }
+    a:focus-visible { outline: 2px solid #343434; outline-offset: 3px; }
+    nav a { display: inline-flex; align-items: center; min-height: 44px; font-size: 14px; }
+    h1 { font-size: 24px; margin: 18px 0 8px; }
+    h2 { font-size: 18px; margin: 28px 0 10px; }
+    p { font-size: 15px; line-height: 1.85; margin: 0 0 12px; overflow-wrap: anywhere; }
+    .date { color: #737373; font-size: 13px; }
+    @media (max-width: 400px) { main { margin-top: 20px; padding: 0 20px; } }
+  </style>
+</head>
+<body>
+<main>
+  <nav><a href="/">打开快传</a></nav>
+  <h1>隐私说明</h1>
+  <p class="date">更新于 2026 年 12 月 14 日</p>
+  <p>quick-transfer 是免登录的实时文件传输工具。双方需要保持网页打开，由接收方选择并同意接收文件。</p>
+  <h2>传输与服务器</h2>
+  <p>文件名、文件摘要与文件内容在两端网页之间进行应用层加密。优先使用 WebRTC 直连；不能建立直连时，服务器临时转发密文，不把文件内容作为离线文件持久保存。</p>
+  <p>服务器仍会处理连接 IP、临时房间与成员凭据摘要、连接信令、随机文件标识、声明大小和中转流量。这些信息用于建立连接、接收授权、限流及控制资源。当前没有第三方访问统计。</p>
+  <p>直连双方可能获知彼此的网络地址。网页使用 Cloudflare STUN 服务发现公网地址，该服务也会收到连接所需的网络信息。</p>
+  <h2>浏览器中的身份与文件</h2>
+  <p>当前标签页使用 sessionStorage 保存临时房间身份、设备名称与文件结果，以便刷新恢复。文件加密密钥不会持久保存，每次重新配对会重新协商。临时设备名称方便辨认，不证明对方的真实身份。</p>
+  <p>接收的文件优先保存在浏览器私有文件存储中，不支持时使用受限的内存副本。成功副本保留到你主动清理或从本页离开房间；对方离开不会删除你的成功副本。异常退出留下的私有临时文件超过一天后，会在下次打开页面时清理。</p>
+  <p>“已接收”表示网页完成接收和校验，“已请求保存”表示已向浏览器发起下载。网页无法确认操作系统最终是否保存成功，请在离开或清理前检查需要的文件。</p>
+  <h2>房间与日志</h2>
+  <p>房间数据保存在服务进程内存中，最长存在一天。异常断线保留 120 秒用于刷新或重连；最后一位在线成员主动离开时删除空房。服务重启会使内存中的房间失效。</p>
+  <p>房间码位于网址的 # 之后，不随网页 HTTP 请求发送。本站关闭常规代理访问日志，不主动记录文件正文、房间码、完整凭据或密钥；必要的运维错误日志仍可能包含网络信息。</p>
+  <h2>使用边界</h2>
+  <p>请通过可信渠道向预期接收人分享房间码。自动密钥确认不等于人工核验对方身份；当前模式依赖 HTTPS 网页与信令服务的可信性，不能防御被替换的网页脚本，也不承诺隐藏双方网络地址。</p>
+</main>
+</body>
+</html>

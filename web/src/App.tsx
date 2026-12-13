@@ -739,6 +739,10 @@ export default function App() {
         )}
       </main>
 
+      <footer className="site-footer">
+        <a href="/privacy.html" target="_blank" rel="noopener noreferrer">隐私说明</a>
+      </footer>
+
       <dialog
         ref={endDialog}
         className="end-dialog"
