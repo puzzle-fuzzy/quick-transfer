@@ -33,6 +33,7 @@ function FileList({
   onSelect,
   onRetry,
   onReselect,
+  canReselect,
   currentBatchIds,
 }: {
   view: TransferView;
@@ -40,7 +41,8 @@ function FileList({
   selectedIds?: ReadonlySet<string>;
   onSelect?: (id: string, checked: boolean) => void;
   onRetry?: (id: string) => void;
-  onReselect?: () => void;
+  onReselect?: (id: string) => void;
+  canReselect?: boolean;
   currentBatchIds?: readonly string[];
 }) {
   if (view.files.length === 0) return null;
@@ -140,8 +142,8 @@ function FileList({
                 className="button button-small button-secondary file-action"
                 type="button"
                 data-testid={`reselect-file-${file.id}`}
-                disabled={view.phase === 'transferring'}
-                onClick={onReselect}
+                disabled={!canReselect}
+                onClick={() => onReselect(file.id)}
               >
                 重新选择
               </button>
@@ -190,6 +192,7 @@ export default function App() {
   const [currentBatchIds, setCurrentBatchIds] = useState<string[]>([]);
   const selectAll = useRef<HTMLInputElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const reselectTargets = useRef<string[] | undefined>(undefined);
   const endDialog = useRef<HTMLDialogElement>(null);
   const keepFilesButton = useRef<HTMLButtonElement>(null);
 
@@ -278,6 +281,14 @@ export default function App() {
     || ended || hasReceivedFiles || canRetryConnection;
 
   useEffect(() => {
+    const input = fileInput.current;
+    if (!input) return;
+    const cancelled = () => { reselectTargets.current = undefined; };
+    input.addEventListener('cancel', cancelled);
+    return () => input.removeEventListener('cancel', cancelled);
+  }, [hasRoom, view.role]);
+
+  useEffect(() => {
     setSelectedIncoming(view.incoming ? new Set(view.incomingIds) : new Set());
     if (view.incoming) setCurrentBatchIds(view.incomingIds);
   }, [view.incoming, incomingKey]);
@@ -295,8 +306,16 @@ export default function App() {
     return () => window.removeEventListener('beforeunload', beforeUnload);
   }, [transferring, hasVolatileFiles]);
 
+  function openFilePicker(targets?: string[]) {
+    // 每个入口都明确覆盖上次模式，取消系统选择后也不会污染普通添加。
+    reselectTargets.current = targets?.length ? [...targets] : undefined;
+    fileInput.current?.click();
+  }
+
   function chooseFiles(event: ChangeEvent<HTMLInputElement>) {
-    if (event.target.files) engine.selectFiles(Array.from(event.target.files));
+    const targets = reselectTargets.current;
+    reselectTargets.current = undefined;
+    if (event.target.files?.length) engine.selectFiles(Array.from(event.target.files), targets);
     // 重选同一份文件也要触发 change。
     event.target.value = '';
   }
@@ -304,6 +323,7 @@ export default function App() {
   function dropFiles(event: DragEvent<HTMLDivElement>) {
     event.preventDefault();
     setDragging(false);
+    reselectTargets.current = undefined;
     if (canSelect && event.dataTransfer.files.length) {
       engine.selectFiles(Array.from(event.dataTransfer.files));
     }
@@ -333,6 +353,7 @@ export default function App() {
   }
 
   function leave() {
+    reselectTargets.current = undefined;
     if (hasReceivedFiles || transferring) setConfirmAction('end');
     else engine.leave();
   }
@@ -343,7 +364,10 @@ export default function App() {
       setClearing(true);
       setDialogError('');
       try {
-        if (confirmAction === 'history') await engine.clearHistory();
+        if (confirmAction === 'history') {
+          reselectTargets.current = undefined;
+          await engine.clearHistory();
+        }
         else await engine.clearReceived();
         setConfirmAction(null);
       } catch {
@@ -387,7 +411,7 @@ export default function App() {
               className="button button-small button-secondary"
               type="button"
               data-testid="reselect-files"
-              onClick={() => fileInput.current?.click()}
+              onClick={() => openFilePicker(needsReselect ? view.files.filter((file) => file.status === 'reselect').map((file) => file.id) : undefined)}
               disabled={!canSelect}
             >
               {needsReselect ? '重新选择文件' : '添加文件'}
@@ -411,7 +435,7 @@ export default function App() {
             className="button button-secondary"
             type="button"
             disabled={!canSelect}
-            onClick={() => fileInput.current?.click()}
+            onClick={() => openFilePicker()}
           >
             选择文件
           </button>
@@ -602,7 +626,8 @@ export default function App() {
                   return next;
                 })}
                 onRetry={(id) => void engine.send([id])}
-                onReselect={() => fileInput.current?.click()}
+                onReselect={(id) => openFilePicker([id])}
+                canReselect={canSelect}
               />
               {view.role === 'receiver' && view.files.length === 0 && (
                 <div className="waiting-files">{waitingText}</div>

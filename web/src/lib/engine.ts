@@ -178,20 +178,21 @@ export class TransferEngine {
     }
     this.restoringFiles = false;
     if (generation !== this.generation) return;
-    this.update({ files, notice: saved.closed ? (files.some(file => file.downloadUrl) ? '此会话已结束，已接收文件仍可保存。' : null) : saved.lease.role === 'sender' && files.length ? '房间已恢复，请重新选择要发送的文件。' : saved.interrupted ? '刷新前的传输已中断，未完成文件需要重新发送。' : null });
+    this.update({ files, notice: saved.closed ? (files.some(file => file.downloadUrl) ? '此会话已结束，已接收文件仍可保存。' : null) : saved.lease.role === 'sender' ? (files.some(file => file.status === 'reselect') ? '房间已恢复，请重新选择要发送的文件。' : null) : saved.interrupted ? '刷新前的传输已中断，未完成文件需要重新发送。' : null });
   }
   clearError = () => { this.update({ error: null, notice: null }); };
 
-  selectFiles = (files: File[]) => {
+  selectFiles = (files: File[], reselectIds?: string[]) => {
     if (this.cleaning || this.view.role === 'receiver' || this.view.phase === 'transferring') return;
     if (files.length > MAX_FILES) { this.update({ error: messages.TOO_MANY_FILES }); return; }
     const valid = files.filter(file => file.size <= MAX_FILE_SIZE);
     if (valid.length === 0 && files.length > 0) { this.update({ error: messages.FILE_TOO_LARGE }); return; }
     const rows = [...this.view.files];
+    const targets = new Set(reselectIds ?? []);
     const used = new Set<string>();
     const choices: [string, File][] = [];
     for (const file of valid) {
-      const match = rows.find(row => !this.completed(row) && row.errorCode !== 'ALREADY_RECEIVED' && !used.has(row.id) && row.name === safeName(file.name) && row.size === file.size);
+      const match = rows.find(row => targets.has(row.id) && !this.completed(row) && row.errorCode !== 'ALREADY_RECEIVED' && !used.has(row.id) && row.name === safeName(file.name) && row.size === file.size);
       const fileId = match?.id ?? id();
       used.add(fileId);
       choices.push([fileId, file]);

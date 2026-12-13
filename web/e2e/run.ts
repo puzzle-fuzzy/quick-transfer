@@ -194,6 +194,12 @@ async function reloadRoom(page: Page) {
   finally { page.off("dialog", handleDialog); }
 }
 
+async function reselectSourceFiles(page: Page, files: string[] | typeof samples) {
+  const chooser = page.waitForEvent("filechooser");
+  await page.getByTestId("reselect-files").click();
+  await (await chooser).setFiles(files);
+}
+
 async function verifyAgain(sender: Page, receiver: Page) {
   await expect(sender.getByTestId("local-device-name")).toHaveText(/\S+/);
   await expect(receiver.getByTestId("local-device-name")).toHaveText(/\S+/);
@@ -261,7 +267,7 @@ async function memberLease(page: Page): Promise<{ code: string; role: string; to
   return page.evaluate(() => JSON.parse(sessionStorage.getItem("quick-transfer.room.v1")!).lease);
 }
 
-async function replaceMembers(sender: Page, receiver: Page, address: string, oldSender: { code: string; role: string; token: string }) {
+async function replaceMembers(sender: Page, receiver: Page, address: string, oldSender: { code: string; role: string; token: string }, oldSenderName: string) {
   const replacementSenderContext = await context(true);
   const replacementReceiverContext = await context(true, true);
   const replacementSender = await replacementSenderContext.newPage();
@@ -276,6 +282,7 @@ async function replaceMembers(sender: Page, receiver: Page, address: string, old
     await expect(replacementSender.getByTestId("file-input")).toHaveCount(1);
     await expectOldIdentityDenied(sender, oldSender);
     await verifyAgain(replacementSender, receiver);
+    await expect(fileRow(receiver, samples[0].name)).toContainText(oldSenderName);
     await receiver.getByTestId("clear-received").click();
     await receiver.getByTestId("confirm-clear-received").click();
     await expect(receiver.locator("a[download]")).toHaveCount(0);
@@ -336,6 +343,13 @@ async function transfer(forceRelay: boolean, mobileReceiver: boolean) {
       for (const sample of receivedSamples) await receiver.getByTestId(`file-select-${await logicalFileId(receiver, sample.name)}`).check();
       await expect(receiver.getByTestId(`file-select-${skippedId}`)).not.toBeChecked();
       await expect(receiver.getByTestId("accept-transfer")).toContainText("2");
+      await paired.receiverContext.grantPermissions(["clipboard-read", "clipboard-write"], { origin: baseUrl });
+      await receiver.setViewportSize({ width: 320, height: 844 });
+      await receiver.getByRole("button", { name: "复制房间码", exact: true }).click();
+      await expect(receiver.getByRole("button", { name: "已复制房间码", exact: true })).toBeVisible();
+      await screenshot(receiver, "active-room-320-copied");
+      await receiver.setViewportSize({ width: 390, height: 844 });
+      await screenshot(receiver, "active-room-390-copied");
       await screenshot(receiver, "partial-selection-offer-mobile");
     }
     await receiver.getByTestId("accept-transfer").click();
@@ -408,6 +422,7 @@ async function transfer(forceRelay: boolean, mobileReceiver: boolean) {
     const sharedAddress = receiver.url();
     const roomCode = new URL(sharedAddress).hash.slice("#/room/".length);
     const oldSender = linkEntry ? await memberLease(sender) : null;
+    const oldSenderName = await sender.getByTestId("local-device-name").innerText();
     await leaveRoom(sender);
     await expect(receiver.getByTestId("room-code-display")).toHaveText(roomCode);
     await expect(receiver.getByText("房间已结束", { exact: true })).toHaveCount(0);
@@ -419,7 +434,7 @@ async function transfer(forceRelay: boolean, mobileReceiver: boolean) {
     await savedAfterClose.saveAs(afterClosePath);
     expect(digest(readFileSync(afterClosePath))).toBe(digest(samples[0].buffer));
     if (linkEntry) {
-      await replaceMembers(sender, receiver, sharedAddress, oldSender!);
+      await replaceMembers(sender, receiver, sharedAddress, oldSender!, oldSenderName);
       await sender.goto(sharedAddress);
       await expect(sender.getByRole("alert")).toContainText(/不存在|已结束|过期/);
       await expect(sender.getByTestId("room-code-display")).toHaveCount(0);
@@ -675,9 +690,38 @@ try {
       await expect(first).toHaveAttribute("href", firstUrl!);
       await expect(third).toHaveAttribute("href", thirdUrl!);
       await expect(paired.receiver.locator('a[download="failure-only-second.bin"]')).toHaveAttribute("href", secondUrl!);
+      // 同名同大小的不同内容是两次新增请求，不能按名称和大小静默替换源文件。
+      const duplicateName = "same-name-different-content.bin";
+      const duplicateFirst = { name: duplicateName, mimeType: "application/octet-stream", buffer: Buffer.alloc(32, 65) };
+      const duplicateSecond = { ...duplicateFirst, buffer: Buffer.alloc(32, 66) };
+      await paired.sender.getByTestId("file-input").setInputFiles([duplicateFirst]);
+      const duplicateFirstId = await logicalFileId(paired.sender, duplicateName);
+      await paired.sender.getByTestId("file-input").setInputFiles([duplicateSecond]);
+      await expect(fileRow(paired.sender, duplicateName)).toHaveCount(2);
+      const duplicateIds = await fileRow(paired.sender, duplicateName).evaluateAll(rows => rows.map(row => row.getAttribute("data-testid")!.slice("file-row-".length)));
+      const duplicateSecondId = duplicateIds.find(id => id !== duplicateFirstId)!;
+      expect(duplicateSecondId).toMatch(/^[a-f0-9]{32}$/);
+      await paired.sender.getByTestId("send-files").click();
+      await expect(paired.receiver.locator('input[data-testid^="file-select-"]')).toHaveCount(2);
+      await paired.receiver.getByTestId("accept-transfer").click();
+      for (const [logicalId, bytes, name] of [
+        [duplicateFirstId, duplicateFirst.buffer, "same-name-first.bin"],
+        [duplicateSecondId, duplicateSecond.buffer, "same-name-second.bin"],
+      ] as const) {
+        const link = paired.receiver.getByTestId(`file-row-${logicalId}`).locator("a[download]");
+        await expect(link).toBeVisible();
+        const downloadEvent = paired.receiver.waitForEvent("download");
+        await link.click();
+        const download = await downloadEvent;
+        const destination = join(artifactDirectory, name);
+        await download.saveAs(destination);
+        expect(digest(readFileSync(destination))).toBe(digest(bytes));
+      }
+      await expect(paired.receiver.locator("a[download]")).toHaveCount(6);
+      await screenshot(paired.receiver, "same-name-two-independent-results");
       await paired.receiver.getByTestId("clear-received").click();
       await paired.receiver.getByRole("button", { name: "继续保存", exact: true }).click();
-      await expect(paired.receiver.locator("a[download]")).toHaveCount(4);
+      await expect(paired.receiver.locator("a[download]")).toHaveCount(6);
       await screenshot(paired.receiver, "new-offer-and-old-results-coexist-mobile");
       await paired.receiver.getByTestId("clear-received").click();
       await paired.receiver.getByTestId("confirm-clear-received").click();
@@ -705,12 +749,15 @@ try {
       await expect(sender.getByTestId("room-code-display")).toHaveText(/\d{8}/);
       const originalCode = await sender.getByTestId("room-code-display").innerText();
       const senderName = await sender.getByTestId("local-device-name").innerText();
+      const originalFileId = await logicalFileId(sender, samples[0].name);
       // 源 File 对象不能凭文件名元数据跨刷新恢复。
       await reloadRoom(sender);
       await expect(sender.getByTestId("room-code-display")).toHaveText(originalCode, { timeout: 20_000 });
       await expect(sender.getByTestId("local-device-name")).toHaveText(senderName);
       await expect(sender.getByText(/重新选择/).first()).toBeVisible();
-      await sender.getByTestId("file-input").setInputFiles([samples[0]]);
+      await reselectSourceFiles(sender, [samples[0]]);
+      await expect(sender.getByTestId(`file-row-${originalFileId}`)).toContainText("待发送");
+      await expect(fileRow(sender, samples[0].name)).toHaveCount(1);
       await receiver.getByTestId("room-code").fill(originalCode.replaceAll(/\s/g, ""));
       await receiver.getByTestId("join-room").click();
       await verifyAgain(sender, receiver);
@@ -756,20 +803,35 @@ try {
       await receiver.getByTestId("clear-received").click();
       await receiver.getByTestId("confirm-clear-received").click();
       await expect(receiver.locator("a[download]")).toHaveCount(0);
-      // 双方同时刷新也保留相同房间，发送方仍必须重新选择源文件。
+      // 已成功项目跨刷新保持完成；另一个尚未发送的源文件必须显式重选。
+      await reloadRoom(sender);
+      await verifyAgain(sender, receiver);
+      await expect(sender.getByTestId(`file-row-${originalFileId}`)).toContainText("已接收");
+      await expect(sender.getByTestId("reselect-files")).toHaveCount(0);
+      await expect(sender.getByTestId(`reselect-file-${originalFileId}`)).toHaveCount(0);
+      await expect(sender.getByText("房间已恢复，请重新选择要发送的文件。", { exact: true })).toHaveCount(0);
+      await sender.getByTestId("file-input").setInputFiles([samples[2]]);
+      const pendingFileId = await logicalFileId(sender, samples[2].name);
       await Promise.all([reloadRoom(sender), reloadRoom(receiver)]);
       await expect(sender.getByTestId("room-code-display")).toHaveText(originalCode, { timeout: 20_000 });
       await expect(sender.getByTestId("local-device-name")).toHaveText(senderName);
       await expect(receiver.getByTestId("local-device-name")).toHaveText(receiverName);
       await expect(sender.getByTestId("send-files")).toBeDisabled();
-      await expect(sender.getByText(/重新选择/).first()).toBeVisible();
+      await expect(sender.getByTestId(`file-row-${originalFileId}`)).toContainText("已接收");
+      await expect(sender.getByTestId(`reselect-file-${originalFileId}`)).toHaveCount(0);
+      await expect(sender.getByTestId(`file-row-${pendingFileId}`)).toContainText("重新选择");
       await verifyAgain(sender, receiver);
       await expect(sender.getByTestId("send-files")).toBeDisabled();
-      await sender.getByTestId("file-input").setInputFiles([samples[0]]);
+      await reselectSourceFiles(sender, [samples[2]]);
+      await expect(sender.getByTestId(`file-row-${pendingFileId}`)).toContainText("待发送");
+      await expect(fileRow(sender, samples[2].name)).toHaveCount(1);
+      await expect(sender.getByTestId(`file-row-${originalFileId}`)).toContainText("已接收");
       await expect(sender.getByTestId("send-files")).toBeEnabled();
       await sender.getByTestId("send-files").click();
+      await expect(receiver.getByTestId(`file-select-${pendingFileId}`)).toBeVisible();
+      await expect(receiver.getByTestId(`file-select-${originalFileId}`)).toHaveCount(0);
       await receiver.getByTestId("accept-transfer").click();
-      await saveAndCheck(receiver, samples[0].name, samples[0].buffer, "refresh-reselected.txt");
+      await saveAndCheck(receiver, samples[2].name, samples[2].buffer, "refresh-reselected.bin");
       await screenshot(sender, "refresh-restored-sender");
       await sender.getByTestId("leave-room").click();
       await expect(sender.getByTestId("create-room")).toBeVisible();
@@ -783,7 +845,7 @@ try {
       await expect(receiver.getByTestId("room-code-display")).toHaveText(originalCode);
       await expect(receiver.getByText("房间已结束", { exact: true })).toHaveCount(0);
       await expect(receiver.getByTestId("confirm-peer")).toHaveCount(0);
-      await saveAndCheck(receiver, samples[0].name, samples[0].buffer, "refresh-after-member-left.txt");
+      await saveAndCheck(receiver, samples[2].name, samples[2].buffer, "refresh-after-member-left.bin");
       await leaveRoom(receiver, true);
       const endedRoom = await receiver.request.post(`${baseUrl}/api/rooms/join`, {
         headers: { Origin: baseUrl }, data: { code: originalCode },

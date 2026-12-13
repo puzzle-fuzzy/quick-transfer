@@ -234,14 +234,14 @@ describe('逐文件结果、部分接收与独立重试', () => {
     const oldUrl = receiver.engine.getSnapshot().files[0].downloadUrl;
     // 模拟完成ACK丢失，发送端重选同名同大小但内容已变的源。
     sender.access.view.files[0] = { ...sender.access.view.files[0], status: 'failed' };
-    sender.engine.selectFiles([source('one.txt', 'new')]);
+    sender.engine.selectFiles([source('one.txt', 'new')], [logical]);
     expect(sender.engine.getSnapshot().files[0].id).toBe(logical);
     await sender.engine.send();
     expect(sender.engine.getSnapshot().files[0].status).toBe('reselect');
     expect(sender.engine.getSnapshot().files[0].errorCode).toBe('ALREADY_RECEIVED');
     expect(receiver.engine.getSnapshot().files[0].downloadUrl).toBe(oldUrl);
     expect(receiver.engine.getSnapshot().incoming).toBe(false);
-    sender.engine.selectFiles([source('one.txt', 'new')]);
+    sender.engine.selectFiles([source('one.txt', 'new')], [logical]);
     expect(sender.engine.getSnapshot().files).toHaveLength(2);
     expect(sender.engine.getSnapshot().files[1].id).not.toBe(logical);
     expect(sender.engine.getSnapshot().files[1].status).toBe('pending');
