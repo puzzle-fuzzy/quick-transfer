@@ -9,7 +9,7 @@
     "build:web": "vite build --config web/vite.config.ts",
     "build": "bun run typecheck && bun run build:web && cargo build --workspace",
     "typecheck": "tsc --project web/tsconfig.json --noEmit",
-    "test:web": "bun test web/src",
+    "test:web": "bun test ./web/src",
     "test:server": "cargo test --workspace",
     "test": "bun run test:web && bun run test:server",
     "test:e2e": "bun web/e2e/run.ts",
