@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <title>使用帮助 · quick-transfer</title>
+  <style>
+    :root { color-scheme: light; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; color: #202020; background: #fafafa; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { max-width: 720px; margin: 40px auto; padding: 0 24px; }
+    a { color: inherit; text-underline-offset: 3px; }
+    a:focus-visible { outline: 2px solid #343434; outline-offset: 3px; }
+    nav a { display: inline-flex; align-items: center; min-height: 44px; font-size: 14px; }
+    h1 { font-size: 24px; margin: 18px 0 8px; }
+    h2 { font-size: 18px; margin: 28px 0 10px; }
+    p, li { font-size: 15px; line-height: 1.85; overflow-wrap: anywhere; }
+    p { margin: 0 0 12px; }
+    ol { padding-left: 24px; }
+    li { padding-left: 3px; margin-bottom: 8px; }
+    @media (max-width: 400px) { main { margin-top: 20px; padding: 0 20px; } }
+  </style>
+</head>
+<body>
+<main>
+  <nav><a href="/">打开快传</a></nav>
+  <h1>使用帮助</h1>
+  <h2>两台设备怎样传文件？</h2>
+  <ol>
+    <li>双方打开 quick-transfer。发送方选择文件并创建房间。</li>
+    <li>通过可信渠道把 8 位房间码或房间链接告诉接收方。接收方输入房间码，或在另一台设备打开链接。</li>
+    <li>连接就绪后，发送方点击发送；接收方勾选需要的文件并确认接收。</li>
+    <li>接收完成后逐项点击“保存文件”，在系统下载位置检查文件，再离开或清理。</li>
+  </ol>
+  <p>无需注册。每个房间同时最多两人，每批最多 32 个文件，单文件不超过 300,000,000 字节（300 MB）。传输期间双方保持网页打开。</p>
+  <h2>刷新后会保留什么？</h2>
+  <p>房间码在网址中；当前标签页的临时身份用于刷新恢复。短断保留 120 秒，房间最长存在一天。服务重启或身份过期后需要重新创建或加入房间。</p>
+  <p>发送方需要重新选择源文件，未完成文件从头重发。已完成的浏览器私有存储副本可恢复保存入口；使用内存接收时，刷新会丢失本页副本，请先保存。</p>
+  <h2>取消、离开与清理有什么区别？</h2>
+  <p>取消只停止当前未完成传输，保留房间和成功项。离开移除自己并清除本页接收副本；对方仍可留在房间。最后一位在线成员主动离开时删除空房。房间没有房主。</p>
+  <p>清除已接收文件释放本页副本；清除记录还会移除其他结果和待发选择。已保存到设备的文件不受影响。请在确认需要的文件已保存后操作。</p>
+  <h2>中断或接收失败怎么办？</h2>
+  <p>短暂断网会尝试恢复原房间。连接恢复后只重试未完成项，成功文件仍可保存。直连中断后可重新发送，后续使用加密中转；不会自动续传未完成文件。</p>
+  <p>存储失败时检查设备空间与浏览器权限。内存接收最多保留合计 300 MB：可减少本次选择，或先保存并主动清理旧副本后重试。300 MB 是产品上限，不保证所有设备和网络都能稳定达到。</p>
+  <p>“已请求保存”表示网页已发起下载，无法确认系统最终落盘。若浏览器拦截下载，请检查浏览器下载提示或权限；不要在找到文件前清除本页副本。</p>
+  <h2>怎样提供有用的问题信息？</h2>
+  <p>在传输页面底部打开“排障信息”，预览后复制给协助排查的人，并说明两端系统、浏览器、操作步骤及现象。排障信息在本地生成，不会自动上传。</p>
+  <p>请勿分享房间链接、临时凭据、文件内容或含个人信息的截图。数据处理方式见<a href="/privacy.html">隐私说明</a>。</p>
+</main>
+</body>
+</html>

@@ -16,6 +16,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, 
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:net';
+import { verifySupport, type SupportResult } from './support-checks';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const project = resolve(root, process.env.QUICK_TRANSFER_COMPAT_PROJECT ?? '.');
@@ -69,6 +70,7 @@ interface PairResult {
   downloads?: { name: string; bytes: number; sha256: string; phase: string }[];
   error?: string;
   cleanupErrors?: string[];
+  support?: SupportResult;
 }
 const samples: Sample[] = [
   { name: '兼容验收 中文空格.txt', mimeType: 'text/plain', buffer: Buffer.from('独立浏览器引擎的合成验收文件，不含用户数据。\n'.repeat(160)) },
@@ -285,6 +287,13 @@ async function exercise(senderName: EngineName, receiverName: EngineName) {
     result.refreshFiles = samples.map((sample, index) => ({ name: sample.name, recoverable: recoverableIds.has(ids[index]), restored: false }));
     if (recoverableIds.size < samples.length) await expect(receiver.getByTestId('save-note')).toContainText('内存副本无法跨刷新保留');
     else await expect(receiver.getByTestId('save-note')).not.toContainText('内存副本无法跨刷新保留');
+    if (process.env.QUICK_TRANSFER_COMPAT_SUPPORT === '1') {
+      result.support = await verifySupport(receiver, { artifacts, prefix: pair, deniedClipboard: true,
+        version: process.env.QUICK_TRANSFER_SUPPORT_VERSION ?? '0.1.1',
+        forbidden: samples.map(sample => sample.name),
+        onBrowserError: message => consoleErrors.push({ pair, side: 'support', kind: 'browser-error', message: redact(message) }),
+      });
+    }
 
     await reload(receiver);
     await expect(receiver.getByTestId('room-code-display')).toHaveText(code);

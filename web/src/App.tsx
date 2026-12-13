@@ -23,6 +23,7 @@ import {
 import { TransferEngine, formatBytes, type TransferView } from './lib/engine';
 import { readRoomRoute, roomUrl, syncRoomUrl, type RoomRoute } from './lib/room-url';
 import { MAX_FILES } from './lib/protocol';
+import { SupportTools } from './SupportTools';
 
 type TransferFile = TransferView['files'][number];
 
@@ -760,7 +761,9 @@ export default function App() {
       </main>
 
       <footer className="site-footer">
+        <a href="/help.html" target="_blank" rel="noopener noreferrer">使用帮助</a>
         <a href="/privacy.html" target="_blank" rel="noopener noreferrer">隐私说明</a>
+        <SupportTools view={view} />
       </footer>
 
       <dialog
