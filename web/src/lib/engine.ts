@@ -380,7 +380,7 @@ export class TransferEngine {
   };
   private suspendConnection(notice: string) {
     if (!this.lease || this.view.phase === 'closed') return;
-    this.stopTransfer(notice, this.view.phase === 'transferring');
+    this.stopTransfer(notice, true);
     this.disconnect(false);
     this.update({ phase: 'reconnecting', incoming: false, mode: null, notice, error: null });
     if (!this.reconnectUntil) { this.reconnectUntil = Date.now() + 120_000; this.authRetryUntil = Date.now() + 5000; }
@@ -544,13 +544,16 @@ export class TransferEngine {
       if (generation !== this.generation || channel !== this.channel) return;
       this.input = this.input.then(async () => { if (generation === this.generation && channel === this.channel) await this.packet(new Uint8Array(event.data)); }).catch(error => { if (generation === this.generation && channel === this.channel) this.fail(error); });
     };
-    channel.onclose = () => {
-      if (channel === this.channel && generation === this.generation && this.view.mode === 'direct') {
-        if (this.view.phase === 'transferring') this.cancelWithNotice('直连已中断，请重新发送。');
-        if (this.view.role === 'sender') void this.chooseMode('relay');
-      }
+    const interrupted = () => {
+      if (channel !== this.channel || generation !== this.generation || this.view.mode !== 'direct') return;
+      channel.onclose = null; channel.onerror = null;
+      if (this.view.phase === 'transferring' || this.view.incoming) this.interruptTransfer('直连已中断，请重新发送。');
+      this.channel = null;
+      channel.close(); this.pc?.close(); this.pc = null;
+      if (this.view.role === 'sender') void this.chooseMode('relay');
     };
-    channel.onerror = () => { if (channel === this.channel && generation === this.generation && this.view.mode === 'direct') this.cancelWithNotice('直连已中断，请重新发送。'); };
+    channel.onclose = interrupted;
+    channel.onerror = interrupted;
   }
   private async chooseMode(mode: 'direct' | 'relay') {
     const generation = this.generation;
@@ -806,7 +809,13 @@ export class TransferEngine {
       }
       case 'complete': this.completeFile = String(value.id); this.wake(); break;
       case 'file-failed': await this.failFile(String(value.id), new Error(typeof value.error === 'string' ? value.error : 'FILE_FAILED'), false); break;
-      case 'cancel': this.stopTransfer('本次传输已取消，房间和已接收文件仍保留。'); break;
+      case 'cancel': {
+        if (value.reason !== undefined && value.reason !== 'connection-interrupted') throw new Error('INVALID_REQUEST');
+        const interrupted = value.reason === 'connection-interrupted';
+        this.stopTransfer(interrupted ? '连接已中断，未完成文件需要重新发送，已接收文件仍保留。' : '本次传输已取消，房间和已接收文件仍保留。', interrupted);
+        if (interrupted && this.view.role === 'sender' && this.view.mode === 'direct') await this.chooseMode('relay');
+        break;
+      }
       default: throw new Error('INVALID_REQUEST');
     }
   }
@@ -877,8 +886,7 @@ export class TransferEngine {
       this.finishBatch();
     } catch (error) {
       if (operation === this.operation) {
-        this.stopTransfer(message(error), true);
-        void this.control({ type: 'cancel' }).catch(() => {});
+        this.interruptTransfer(message(error));
       }
     }
   };
@@ -908,6 +916,10 @@ export class TransferEngine {
   private cancelWithNotice(notice: string) {
     this.stopTransfer(notice);
     if (this.socket?.readyState === WebSocket.OPEN) void this.control({ type: 'cancel' }).catch(() => {});
+  }
+  private interruptTransfer(notice: string) {
+    this.stopTransfer(notice, true);
+    if (this.socket?.readyState === WebSocket.OPEN) void this.control({ type: 'cancel', reason: 'connection-interrupted' }).catch(() => {});
   }
   private stopTransfer(notice: string, failed = false) {
     this.operation++;
@@ -955,7 +967,7 @@ export class TransferEngine {
     this.update({ error: message(error) });
   }
   private endRemote(notice: string) {
-    this.stopTransfer(notice);
+    this.stopTransfer(notice, true);
     this.disconnect(false);
     this.update({ phase: 'closed', incoming: false, notice, mode: null });
   }
