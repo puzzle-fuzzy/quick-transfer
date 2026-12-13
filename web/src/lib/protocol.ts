@@ -1,11 +1,13 @@
 export const MAX_FILE_SIZE = 300_000_000;
 export const MAX_FILES = 32;
+export const MAX_HISTORY_FILES = 256;
 export const CHUNK_SIZE = 32 * 1024;
 export const HEADER_SIZE = 22;
 export const encoder = new TextEncoder();
 export const decoder = new TextDecoder('utf-8', { fatal: true });
 export type Role = 'sender' | 'receiver';
 export interface FileInfo { id: string; name: string; size: number }
+export interface OfferedFile extends FileInfo { logicalId: string }
 export interface Lease { code: string; role: Role; token: string; expiresAt: number }
 export function hex(bytes: Uint8Array): string {
   return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
@@ -14,14 +16,24 @@ export function id(): string { return hex(crypto.getRandomValues(new Uint8Array(
 export function safeName(value: string): string {
   return value.replace(/[\u0000-\u001f\u007f/\\]/g, '_').slice(0, 240) || '未命名文件';
 }
-export function validFiles(value: unknown): value is FileInfo[] {
-  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_FILES) return false;
+export function validFiles(value: unknown, limit = MAX_FILES): value is FileInfo[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > limit) return false;
   const ids = new Set<string>();
   return value.every(file => {
     if (!file || typeof file !== 'object' || !/^[a-f0-9]{32}$/.test(file.id) ||
       typeof file.name !== 'string' || file.name.length === 0 || file.name.length > 1024 ||
       file.id === '0'.repeat(32) || !Number.isSafeInteger(file.size) || file.size < 0 || file.size > MAX_FILE_SIZE || ids.has(file.id)) return false;
     ids.add(file.id);
+    return true;
+  });
+}
+export function validOfferFiles(value: unknown): value is OfferedFile[] {
+  if (!validFiles(value)) return false;
+  const logical = new Set<string>();
+  return value.every(file => {
+    const logicalId = (file as OfferedFile).logicalId;
+    if (typeof logicalId !== 'string' || !/^[a-f0-9]{32}$/.test(logicalId) || logicalId === '0'.repeat(32) || logical.has(logicalId)) return false;
+    logical.add(logicalId);
     return true;
   });
 }

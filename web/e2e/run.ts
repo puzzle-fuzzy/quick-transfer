@@ -109,7 +109,7 @@ async function screenshot(page: Page, name: string) {
   await page.screenshot({ path: join(artifactDirectory, `${name}.png`), fullPage: true });
 }
 
-async function pair(forceRelay = false, mobileReceiver = false, files: string[] | typeof samples = samples, slowReceiver = false, linkEntry = false) {
+async function pair(forceRelay = false, mobileReceiver = false, files: string[] | typeof samples = samples, slowReceiver = false, linkEntry = false, failReceiverFile = 0) {
   const senderContext = await context(forceRelay);
   const receiverContext = await context(forceRelay, mobileReceiver);
   if (slowReceiver) {
@@ -123,6 +123,33 @@ async function pair(forceRelay = false, mobileReceiver = false, files: string[] 
         return write.call(this, data);
       };
     });
+  }
+  if (failReceiverFile) {
+    // 只让指定接收文件的一次真实OPFS写入失败，验证业务级逐项恢复而非伪造引擎状态。
+    await receiverContext.addInitScript((fileIndex) => {
+      const filePrototype = globalThis.FileSystemFileHandle?.prototype;
+      const streamPrototype = globalThis.FileSystemWritableFileStream?.prototype;
+      if (!filePrototype || !streamPrototype) return;
+      const open = filePrototype.createWritable;
+      const write = streamPrototype.write;
+      let opened = 0;
+      let failed = false;
+      let target: FileSystemWritableFileStream | null = null;
+      (window as unknown as { __opfsFailureCount: number }).__opfsFailureCount = 0;
+      filePrototype.createWritable = async function(options) {
+        const stream = await open.call(this, options);
+        if (++opened === fileIndex) target = stream;
+        return stream;
+      };
+      streamPrototype.write = async function(data) {
+        if (this === target && !failed) {
+          failed = true;
+          (window as unknown as { __opfsFailureCount: number }).__opfsFailureCount++;
+          throw new DOMException("E2E only: one file cannot be written", "QuotaExceededError");
+        }
+        return write.call(this, data);
+      };
+    }, failReceiverFile);
   }
   const sender = await senderContext.newPage();
   const receiver = await receiverContext.newPage();
@@ -145,16 +172,12 @@ async function pair(forceRelay = false, mobileReceiver = false, files: string[] 
     await receiver.getByTestId("join-room").click();
   }
   await verifyAgain(sender, receiver);
-  const ownName = await sender.getByTestId("local-device-name").innerText();
-  const otherName = await receiver.getByTestId("local-device-name").innerText();
-  await expect(receiver.getByTestId("peer-device-name")).toHaveText(ownName);
-  await expect(sender.getByTestId("peer-device-name")).toHaveText(otherName);
   await expect(receiver).toHaveURL(address);
   if (linkEntry) {
     await expect(receiver.getByRole("heading", { name: "接收文件", exact: true })).toBeVisible();
     await expect(receiver.getByTestId("file-input")).toHaveCount(0);
   }
-  await screenshot(receiver, `${forceRelay ? "relay" : "direct"}-verification${mobileReceiver ? "-mobile" : ""}`);
+  await screenshot(receiver, `${forceRelay ? "relay" : "direct"}-connected${mobileReceiver ? "-mobile" : ""}`);
   await expect(sender.getByTestId("send-files")).toBeEnabled({ timeout: 20_000 });
   await expect(sender.getByTestId("connection-mode")).toHaveText(forceRelay ? "加密中转" : "直连");
   await expect(receiver.getByTestId("connection-mode")).toHaveText(forceRelay ? "加密中转" : "直连");
@@ -172,10 +195,17 @@ async function reloadRoom(page: Page) {
 }
 
 async function verifyAgain(sender: Page, receiver: Page) {
+  await expect(sender.getByTestId("local-device-name")).toHaveText(/\S+/);
+  await expect(receiver.getByTestId("local-device-name")).toHaveText(/\S+/);
+  const senderName = await sender.getByTestId("local-device-name").innerText();
+  const receiverName = await receiver.getByTestId("local-device-name").innerText();
+  await expect(sender.getByTestId("peer-device-name")).toHaveText(receiverName, { timeout: 20_000 });
+  await expect(receiver.getByTestId("peer-device-name")).toHaveText(senderName, { timeout: 20_000 });
   for (const page of [sender, receiver]) {
     await expect(page.getByText("可以传输文件", { exact: true })).toBeVisible({ timeout: 20_000 });
     await expect(page.getByTestId("confirm-peer")).toHaveCount(0);
     await expect(page.getByTestId("verification-code")).toHaveCount(0);
+    await expect(page.getByText(/核对两端校验码|重新核对/)).toHaveCount(0);
   }
 }
 
@@ -189,6 +219,16 @@ async function saveAndCheck(page: Page, name: string, expected: Buffer, target: 
   await download.saveAs(path);
   expect(await download.failure()).toBeNull();
   expect(digest(readFileSync(path))).toBe(digest(expected));
+}
+
+function fileRow(page: Page, name: string) {
+  return page.locator(`[data-file-name=${JSON.stringify(name)}]`);
+}
+
+async function logicalFileId(page: Page, name: string) {
+  const value = await fileRow(page, name).getAttribute("data-testid");
+  expect(value).toMatch(/^file-row-[a-f0-9]{32}$/);
+  return value!.slice("file-row-".length);
 }
 
 async function leaveRoom(page: Page, hasReceivedFiles = false) {
@@ -228,6 +268,7 @@ async function replaceMembers(sender: Page, receiver: Page, address: string, old
   const replacementReceiver = await replacementReceiverContext.newPage();
   const roomCode = new URL(address).hash.slice("#/room/".length);
   try {
+    await expect(receiver.getByTestId("peer-device-name")).toHaveText("等待对方加入");
     // 创建者离开后，下一位补发送槽；创建并不授予永久房主身份。
     await replacementSender.goto(address);
     await expect(replacementSender.getByTestId("room-code-display")).toHaveText(roomCode);
@@ -247,6 +288,7 @@ async function replaceMembers(sender: Page, receiver: Page, address: string, old
     const oldReceiver = await memberLease(receiver);
     await leaveRoom(receiver, true);
     await expect(replacementSender.getByTestId("room-code-display")).toHaveText(roomCode);
+    await expect(replacementSender.getByTestId("peer-device-name")).toHaveText("等待对方加入");
     await expect(replacementSender.getByText("房间已结束", { exact: true })).toHaveCount(0);
     // 接收者离开也只释放自身槽位，下一位接收者可以继续使用同一个房间。
     await replacementReceiver.goto(address);
@@ -254,6 +296,8 @@ async function replaceMembers(sender: Page, receiver: Page, address: string, old
     await expect(replacementReceiver.getByRole("heading", { name: "接收文件", exact: true })).toBeVisible();
     await expectOldIdentityDenied(receiver, oldReceiver);
     await verifyAgain(replacementSender, replacementReceiver);
+    // 旧成功项不应自动重发给新成员，显式重新选择代表一份新的发送请求。
+    await replacementSender.getByTestId("file-input").setInputFiles([samples[0]]);
     await expect(replacementSender.getByTestId("send-files")).toBeEnabled();
     await replacementSender.getByTestId("send-files").click();
     await replacementReceiver.getByTestId("accept-transfer").click();
@@ -276,13 +320,40 @@ async function transfer(forceRelay: boolean, mobileReceiver: boolean) {
   const linkEntry = forceRelay && mobileReceiver;
   const paired = await pair(forceRelay, mobileReceiver, samples, false, linkEntry);
   const { sender, receiver } = paired;
+  const receivedSamples = forceRelay ? samples : samples.slice(0, 2);
   try {
     await sender.getByTestId("send-files").click();
     await expect(receiver.getByTestId("accept-transfer")).toBeVisible({ timeout: 15_000 });
     await screenshot(receiver, `${forceRelay ? "relay" : "direct"}-offer${mobileReceiver ? "-mobile" : ""}`);
+    let skippedId: string | null = null;
+    if (!forceRelay) {
+      await receiver.setViewportSize({ width: 390, height: 844 });
+      const omitted = receiver.locator(`[data-file-name=${JSON.stringify(samples[2].name)}]`);
+      skippedId = (await omitted.getAttribute("data-testid"))!.slice("file-row-".length);
+      await receiver.getByTestId("select-all-files").uncheck();
+      await expect(receiver.getByTestId("accept-transfer")).toBeDisabled();
+      await expect(receiver.getByRole("progressbar")).toHaveCount(0);
+      for (const sample of receivedSamples) await receiver.getByTestId(`file-select-${await logicalFileId(receiver, sample.name)}`).check();
+      await expect(receiver.getByTestId(`file-select-${skippedId}`)).not.toBeChecked();
+      await expect(receiver.getByTestId("accept-transfer")).toContainText("2");
+      await screenshot(receiver, "partial-selection-offer-mobile");
+    }
     await receiver.getByTestId("accept-transfer").click();
-    await expect(receiver.locator("a[download]")).toHaveCount(samples.length, { timeout: 45_000 });
+    await expect(receiver.locator("a[download]")).toHaveCount(receivedSamples.length, { timeout: 45_000 });
     await expect(receiver.getByText("已接收", { exact: true }).first()).toBeVisible();
+    if (skippedId) {
+      for (const page of [sender, receiver]) await expect(page.getByTestId(`file-row-${skippedId}`)).toContainText("未选择");
+      await expect(receiver.locator(`a[download=${JSON.stringify(samples[2].name)}]`)).toHaveCount(0);
+      const storedNames = await receiver.evaluate(async () => {
+        const root = await navigator.storage.getDirectory();
+        const directory = await root.getDirectoryHandle("quick-transfer");
+        const names: string[] = [];
+        for await (const [name] of directory as unknown as AsyncIterable<[string, FileSystemHandle]>) names.push(name);
+        return names;
+      });
+      expect(storedNames.some(name => name.includes(skippedId!))).toBe(false);
+      await screenshot(receiver, "partial-selection-two-of-three");
+    }
     if (linkEntry) {
       const originalCode = (await receiver.getByTestId("room-code-display").innerText()).replaceAll(/\s/g, "");
       const originalAddress = new URL(`/#/room/${originalCode}`, baseUrl).href;
@@ -319,7 +390,7 @@ async function transfer(forceRelay: boolean, mobileReceiver: boolean) {
     const mode = forceRelay ? "relay" : "direct";
     const downloadDirectory = join(artifactDirectory, `${mode}-downloads`);
     mkdirSync(downloadDirectory, { recursive: true });
-    for (const sample of samples) {
+    for (const sample of receivedSamples) {
       const link = receiver.locator(`a[download=${JSON.stringify(sample.name)}]`);
       const downloadEvent = receiver.waitForEvent("download");
       await link.click();
@@ -340,7 +411,7 @@ async function transfer(forceRelay: boolean, mobileReceiver: boolean) {
     await leaveRoom(sender);
     await expect(receiver.getByTestId("room-code-display")).toHaveText(roomCode);
     await expect(receiver.getByText("房间已结束", { exact: true })).toHaveCount(0);
-    await expect(receiver.locator("a[download]")).toHaveCount(samples.length);
+    await expect(receiver.locator("a[download]")).toHaveCount(receivedSamples.length);
     const afterClose = receiver.waitForEvent("download");
     await receiver.locator(`a[download=${JSON.stringify(samples[0].name)}]`).click();
     const savedAfterClose = await afterClose;
@@ -456,7 +527,7 @@ try {
     try {
       await page.getByTestId("file-input").setInputFiles(oversized);
       await expect(page.getByRole("alert")).toContainText("不能超过 300 MB");
-      await expect(page.locator("[data-file-name]")).toHaveCount(0);
+      await expect(page.locator('[data-file-name="oversized-sparse.bin"]')).toHaveCount(0);
     } finally { unlinkSync(oversized); }
     const input = page.getByTestId("room-code");
     await input.focus();
@@ -472,7 +543,7 @@ try {
     await screenshot(page, "invalid-room-url");
     await layoutContext.close();
   });
-  await check("WebRTC 直连多文件、空文件与逐文件下载摘要", () => transfer(false, false));
+  await check("自动握手后直连多文件部分接收，未选择文件不传输", () => transfer(false, false));
   await check("房间网址分享、无房主成员替换与空房删除", () => transfer(true, true));
   await check("16 MiB 文件通过直连背压与接收确认后摘要一致", () => largeTransfer(16 * 1024 * 1024, false));
   await check("恰好300 MB文件通过加密中转后摘要一致", () => largeTransfer(300_000_000, true));
@@ -504,72 +575,119 @@ try {
       await paired.receiverContext.close();
     }
   });
-  await check("接收中取消不会发布半个文件，重新发送后可完整保存", async () => {
-    const source = fixture("cancel-and-retry.bin", 16 * 1024 * 1024);
-    const destination = join(artifactDirectory, "retry-received.bin");
-    const paired = await pair(true, false, [source.path]);
+  await check("部分成功后取消只重试未完成文件，不离开当前房间", async () => {
+    const first = fixture("cancel-kept-first.bin", 8192);
+    const second = fixture("cancel-only-second.bin", 16 * 1024 * 1024);
+    const destination = join(artifactDirectory, "cancel-second-retried.bin");
+    const paired = await pair(true, true, [first.path, second.path], true);
     try {
+      const code = await paired.sender.getByTestId("room-code-display").innerText();
       await paired.sender.getByTestId("send-files").click();
       await paired.receiver.getByTestId("accept-transfer").click();
-      await expect(paired.receiver.getByRole("progressbar")).toBeVisible();
+      const firstLink = paired.receiver.locator('a[download="cancel-kept-first.bin"]');
+      await expect(firstLink).toBeVisible();
+      const firstId = await logicalFileId(paired.receiver, "cancel-kept-first.bin");
+      const secondId = await logicalFileId(paired.receiver, "cancel-only-second.bin");
+      const firstUrl = await firstLink.getAttribute("href");
+      await expect(paired.receiver.getByRole("progressbar", { name: "cancel-only-second.bin传输进度", exact: true })).toBeVisible();
       await paired.receiver.getByTestId("cancel-transfer").click();
-      await expect(paired.sender.getByText("已取消", { exact: true })).toBeVisible();
-      await expect(paired.receiver.locator("a[download]")).toHaveCount(0);
-      await paired.sender.getByTestId("send-files").click();
+      await expect(paired.sender.getByTestId(`file-row-${secondId}`)).toContainText("已取消");
+      await expect(firstLink).toHaveAttribute("href", firstUrl!);
+      await expect(paired.receiver.locator('a[download="cancel-only-second.bin"]')).toHaveCount(0);
+      for (const page of [paired.sender, paired.receiver]) await expect(page.getByTestId("room-code-display")).toHaveText(code);
+      await expect(paired.sender.getByTestId(`retry-file-${firstId}`)).toHaveCount(0);
+      await paired.sender.getByTestId(`retry-file-${secondId}`).click();
+      await expect(paired.receiver.getByTestId(`file-select-${secondId}`)).toBeChecked();
+      await expect(paired.receiver.locator('input[data-testid^="file-select-"]')).toHaveCount(1);
+      await expect(paired.receiver.getByTestId(`file-select-${firstId}`)).toHaveCount(0);
+      await expect(firstLink).toHaveAttribute("href", firstUrl!);
       await paired.receiver.getByTestId("accept-transfer").click();
-      const link = paired.receiver.locator('a[download="cancel-and-retry.bin"]');
+      const link = paired.receiver.locator('a[download="cancel-only-second.bin"]');
       await expect(link).toBeVisible({ timeout: 45_000 });
       const downloadEvent = paired.receiver.waitForEvent("download");
       await link.click();
       const download = await downloadEvent;
       await download.saveAs(destination);
-      expect(await fileDigest(destination)).toBe(source.digest);
-      await screenshot(paired.receiver, "cancel-and-retry-complete");
+      expect(await fileDigest(destination)).toBe(second.digest);
+      await expect(firstLink).toHaveAttribute("href", firstUrl!);
+      await expect(paired.receiver.getByTestId(`file-row-${firstId}`)).toHaveCount(1);
+      await expect(paired.receiver.getByTestId(`file-row-${secondId}`)).toHaveCount(1);
+      await saveAndCheck(paired.receiver, "cancel-kept-first.bin", readFileSync(first.path), "cancel-first-preserved.bin");
+      await screenshot(paired.receiver, "partial-cancel-retry-complete");
     } catch (error) {
-      await screenshot(paired.sender, "cancel-and-retry-failed-sender");
-      await screenshot(paired.receiver, "cancel-and-retry-failed-receiver");
-      writeFileSync(join(artifactDirectory, "cancel-and-retry-failed-sender.txt"), await paired.sender.locator("body").innerText());
-      writeFileSync(join(artifactDirectory, "cancel-and-retry-failed-receiver.txt"), await paired.receiver.locator("body").innerText());
+      await screenshot(paired.sender, "partial-cancel-failed-sender");
+      await screenshot(paired.receiver, "partial-cancel-failed-receiver");
+      writeFileSync(join(artifactDirectory, "partial-cancel-failed-sender.txt"), await paired.sender.locator("body").innerText());
+      writeFileSync(join(artifactDirectory, "partial-cancel-failed-receiver.txt"), await paired.receiver.locator("body").innerText());
       throw error;
     } finally {
       await paired.senderContext.close();
       await paired.receiverContext.close();
-      unlinkSync(source.path);
-      if (existsSync(destination)) unlinkSync(destination);
+      for (const path of [first.path, second.path, destination]) if (existsSync(path)) unlinkSync(path);
     }
   });
-  await check("保存请求不自动清理文件，确认清理后才能接收下一批", async () => {
-    const paired = await pair(true, true, [samples[0]]);
+  await check("逐文件失败保留成功结果，单项重试和新批次可与旧文件共存", async () => {
+    const files = [
+      { ...samples[0], name: "failure-kept-first.txt" },
+      { ...samples[2], name: "failure-only-second.bin" },
+      { ...samples[0], name: "failure-continued-third.txt", buffer: Buffer.from("第二项失败后仍应继续处理下一项。".repeat(100)) },
+    ];
+    const paired = await pair(true, true, files, false, false, 2);
     try {
       await paired.sender.getByTestId("send-files").click();
       await paired.receiver.getByTestId("accept-transfer").click();
-      const link = paired.receiver.locator(`a[download=${JSON.stringify(samples[0].name)}]`);
-      await expect(link).toBeVisible();
-      const firstDownload = paired.receiver.waitForEvent("download");
-      await link.click();
-      await firstDownload;
-      await expect(link).toBeVisible();
-      await paired.receiver.getByTestId("clear-received").click();
-      await expect(paired.receiver.getByRole("dialog", { name: "清除本页接收文件？" })).toBeVisible();
-      await paired.receiver.getByRole("button", { name: "继续保存", exact: true }).click();
-      await expect(link).toBeVisible();
+      const first = paired.receiver.locator('a[download="failure-kept-first.txt"]');
+      const third = paired.receiver.locator('a[download="failure-continued-third.txt"]');
+      const firstId = await logicalFileId(paired.receiver, files[0].name);
+      const secondId = await logicalFileId(paired.receiver, files[1].name);
+      const thirdId = await logicalFileId(paired.receiver, files[2].name);
+      await expect(first).toBeVisible();
+      await expect(third).toBeVisible();
+      const firstUrl = await first.getAttribute("href");
+      const thirdUrl = await third.getAttribute("href");
+      expect(await paired.receiver.evaluate(() => (window as unknown as { __opfsFailureCount: number }).__opfsFailureCount)).toBe(1);
+      for (const page of [paired.sender, paired.receiver]) await expect(page.getByTestId(`file-row-${secondId}`)).toContainText("失败");
+      await expect(paired.receiver.locator('a[download="failure-only-second.bin"]')).toHaveCount(0);
+      await saveAndCheck(paired.receiver, files[0].name, files[0].buffer, "failure-first-preserved.txt");
+      await saveAndCheck(paired.receiver, files[2].name, files[2].buffer, "failure-third-continued.txt");
+      await screenshot(paired.receiver, "per-file-failure-keeps-other-results");
+      await paired.sender.getByTestId(`retry-file-${secondId}`).click();
+      await expect(paired.receiver.getByTestId(`file-select-${secondId}`)).toBeChecked();
+      await expect(paired.receiver.locator('input[data-testid^="file-select-"]')).toHaveCount(1);
+      await expect(paired.receiver.getByTestId(`file-select-${firstId}`)).toHaveCount(0);
+      await expect(paired.receiver.getByTestId(`file-select-${thirdId}`)).toHaveCount(0);
+      await expect(first).toHaveAttribute("href", firstUrl!);
+      await expect(third).toHaveAttribute("href", thirdUrl!);
+      await paired.receiver.getByTestId("accept-transfer").click();
+      await saveAndCheck(paired.receiver, files[1].name, files[1].buffer, "failure-second-retried.bin");
+      for (const file of files) await expect(fileRow(paired.receiver, file.name)).toHaveCount(1);
+      const secondUrl = await paired.receiver.locator('a[download="failure-only-second.bin"]').getAttribute("href");
+      // 无需先清理已经成功的三个结果，新offer仅选择新文件。
+      const later = { name: "later-offer.txt", mimeType: "text/plain", buffer: Buffer.from("新的文件不应清除已有接收结果。") };
+      await paired.sender.getByTestId("file-input").setInputFiles([later]);
       await paired.sender.getByTestId("send-files").click();
-      await expect(paired.sender.getByText("对方尚有未保存文件，请稍后重新发送。", { exact: true })).toBeVisible();
-      await expect(link).toBeVisible();
-      await expect(paired.receiver.getByTestId("accept-transfer")).toHaveCount(0);
+      await expect(paired.receiver.getByTestId("accept-transfer")).toBeVisible();
+      await expect(paired.receiver.locator('input[data-testid^="file-select-"]')).toHaveCount(1);
+      await expect(paired.receiver.locator("a[download]")).toHaveCount(3);
+      await paired.receiver.getByTestId("accept-transfer").click();
+      await saveAndCheck(paired.receiver, later.name, later.buffer, "later-offer-received.txt");
+      await expect(paired.receiver.locator("a[download]")).toHaveCount(4);
+      await expect(first).toHaveAttribute("href", firstUrl!);
+      await expect(third).toHaveAttribute("href", thirdUrl!);
+      await expect(paired.receiver.locator('a[download="failure-only-second.bin"]')).toHaveAttribute("href", secondUrl!);
+      await paired.receiver.getByTestId("clear-received").click();
+      await paired.receiver.getByRole("button", { name: "继续保存", exact: true }).click();
+      await expect(paired.receiver.locator("a[download]")).toHaveCount(4);
+      await screenshot(paired.receiver, "new-offer-and-old-results-coexist-mobile");
       await paired.receiver.getByTestId("clear-received").click();
       await paired.receiver.getByTestId("confirm-clear-received").click();
       await expect(paired.receiver.locator("a[download]")).toHaveCount(0);
-      await paired.sender.getByTestId("send-files").click();
-      await paired.receiver.getByTestId("accept-transfer").click();
-      await expect(link).toBeVisible();
-      const finalDownload = paired.receiver.waitForEvent("download");
-      await link.click();
-      const saved = await finalDownload;
-      const destination = join(artifactDirectory, "second-batch.txt");
-      await saved.saveAs(destination);
-      expect(digest(readFileSync(destination))).toBe(digest(samples[0].buffer));
-      await screenshot(paired.receiver, "second-batch-mobile");
+    } catch (error) {
+      await screenshot(paired.sender, "per-file-failure-sender");
+      await screenshot(paired.receiver, "per-file-failure-receiver");
+      writeFileSync(join(artifactDirectory, "per-file-failure-sender.txt"), await paired.sender.locator("body").innerText());
+      writeFileSync(join(artifactDirectory, "per-file-failure-receiver.txt"), await paired.receiver.locator("body").innerText());
+      throw error;
     } finally {
       await paired.senderContext.close();
       await paired.receiverContext.close();
@@ -586,18 +704,22 @@ try {
       await sender.getByTestId("create-room").click();
       await expect(sender.getByTestId("room-code-display")).toHaveText(/\d{8}/);
       const originalCode = await sender.getByTestId("room-code-display").innerText();
+      const senderName = await sender.getByTestId("local-device-name").innerText();
       // 源 File 对象不能凭文件名元数据跨刷新恢复。
       await reloadRoom(sender);
       await expect(sender.getByTestId("room-code-display")).toHaveText(originalCode, { timeout: 20_000 });
+      await expect(sender.getByTestId("local-device-name")).toHaveText(senderName);
       await expect(sender.getByText(/重新选择/).first()).toBeVisible();
       await sender.getByTestId("file-input").setInputFiles([samples[0]]);
       await receiver.getByTestId("room-code").fill(originalCode.replaceAll(/\s/g, ""));
       await receiver.getByTestId("join-room").click();
       await verifyAgain(sender, receiver);
+      const receiverName = await receiver.getByTestId("local-device-name").innerText();
       await expect(sender.getByTestId("send-files")).toBeEnabled();
       // 接收端刷新时，对方房间仍存在并回到核对过程。
       await reloadRoom(receiver);
       await expect(receiver.getByTestId("room-code-display")).toHaveText(originalCode, { timeout: 20_000 });
+      await expect(receiver.getByTestId("local-device-name")).toHaveText(receiverName);
       await expect(sender.getByTestId("room-code-display")).toHaveText(originalCode);
       await expect(sender.getByTestId("create-room")).toHaveCount(0);
       await verifyAgain(sender, receiver);
@@ -637,6 +759,8 @@ try {
       // 双方同时刷新也保留相同房间，发送方仍必须重新选择源文件。
       await Promise.all([reloadRoom(sender), reloadRoom(receiver)]);
       await expect(sender.getByTestId("room-code-display")).toHaveText(originalCode, { timeout: 20_000 });
+      await expect(sender.getByTestId("local-device-name")).toHaveText(senderName);
+      await expect(receiver.getByTestId("local-device-name")).toHaveText(receiverName);
       await expect(sender.getByTestId("send-files")).toBeDisabled();
       await expect(sender.getByText(/重新选择/).first()).toBeVisible();
       await verifyAgain(sender, receiver);
@@ -682,6 +806,7 @@ try {
     const paired = await pair(true, true, [source.path], true);
     try {
       const code = await paired.sender.getByTestId("room-code-display").innerText();
+      const fileId = await logicalFileId(paired.sender, "refresh-inflight.bin");
       await paired.sender.getByTestId("send-files").click();
       await paired.receiver.getByTestId("accept-transfer").click();
       await expect(paired.receiver.getByRole("progressbar")).toBeVisible();
@@ -690,8 +815,8 @@ try {
       await expect(paired.sender.getByTestId("room-code-display")).toHaveText(code);
       await expect(paired.receiver.locator("a[download]")).toHaveCount(0);
       await verifyAgain(paired.sender, paired.receiver);
-      await expect(paired.sender.getByTestId("send-files")).toBeEnabled();
-      await paired.sender.getByTestId("send-files").click();
+      await expect(paired.sender.getByTestId(`retry-file-${fileId}`)).toBeEnabled();
+      await paired.sender.getByTestId(`retry-file-${fileId}`).click();
       await paired.receiver.getByTestId("accept-transfer").click();
       const link = paired.receiver.locator('a[download="refresh-inflight.bin"]');
       await expect(link).toBeVisible({ timeout: 45_000 });

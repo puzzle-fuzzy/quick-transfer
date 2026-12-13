@@ -22,15 +22,26 @@ import {
 } from 'react';
 import { TransferEngine, formatBytes, type TransferView } from './lib/engine';
 import { readRoomRoute, roomUrl, syncRoomUrl, type RoomRoute } from './lib/room-url';
+import { MAX_FILES } from './lib/protocol';
 
 type TransferFile = TransferView['files'][number];
 
 function FileList({
   view,
   onDownload,
+  selectedIds,
+  onSelect,
+  onRetry,
+  onReselect,
+  currentBatchIds,
 }: {
   view: TransferView;
   onDownload: (id: string) => void;
+  selectedIds?: ReadonlySet<string>;
+  onSelect?: (id: string, checked: boolean) => void;
+  onRetry?: (id: string) => void;
+  onReselect?: () => void;
+  currentBatchIds?: readonly string[];
 }) {
   if (view.files.length === 0) return null;
 
@@ -43,31 +54,52 @@ function FileList({
     'download-requested': '已请求保存',
     failed: '传输失败',
     cancelled: '已取消',
-    rejected: '已拒收',
+    rejected: view.role === 'sender' ? '对方已拒收' : '已拒收',
+    skipped: '未选择',
   };
+  const currentIds = new Set(view.incomingIds);
+  const latestIds = new Set(currentBatchIds ?? view.incomingIds);
+  const orderedFiles = view.role === 'receiver' && latestIds.size > 0
+    ? [...view.files.filter((file) => latestIds.has(file.id)), ...view.files.filter((file) => !latestIds.has(file.id))]
+    : view.files;
+  const canRetry = view.phase === 'ready';
 
   return (
     <ul className="file-list" aria-label="文件列表">
-      {view.files.map((file) => {
+      {orderedFiles.map((file) => {
         const active = file.status === 'sending' || file.status === 'receiving';
         const progress = Math.min(file.size, Math.max(0, file.progress));
         const complete = file.status === 'received' || file.status === 'download-requested';
+        const selectable = view.incoming && currentIds.has(file.id) && Boolean(onSelect);
+        const checked = selectedIds?.has(file.id) ?? false;
+        const retryable = ['failed', 'cancelled', 'skipped', 'rejected'].includes(file.status);
         return (
           <li
-            className="file-row"
+            className={`file-row${selectable ? ' is-selectable' : ''}`}
             key={file.id}
             data-testid={`file-row-${file.id}`}
             data-file-name={file.name}
           >
-            <FileIcon className="file-icon" size={20} aria-hidden="true" />
+            {selectable ? (
+              <label className="file-select-control">
+                <input
+                  type="checkbox"
+                  data-testid={`file-select-${file.id}`}
+                  aria-label={`接收 ${file.name}`}
+                  checked={checked}
+                  onChange={(event) => onSelect?.(file.id, event.target.checked)}
+                />
+              </label>
+            ) : <FileIcon className="file-icon" size={20} aria-hidden="true" />}
             <div className="file-detail">
               <div className="file-name">{file.name}</div>
               <div className="file-meta">
                 <span>{formatBytes(file.size)}</span>
                 <span className="file-state">
                   {complete && <Check size={13} aria-hidden="true" />}
-                  {labels[file.status]}
+                  {selectable && !checked ? '未选择' : complete && view.role === 'sender' && file.peerDeviceName ? `${file.peerDeviceName} 已接收` : labels[file.status]}
                 </span>
+                {file.peerDeviceName && (view.role === 'receiver' || !complete) && <span className="file-peer">{view.role === 'receiver' ? '来自 ' : '发送给 '}{file.peerDeviceName}</span>}
               </div>
               {active && (
                 <div className="file-progress">
@@ -81,7 +113,7 @@ function FileList({
               )}
               {file.error && <p className="file-error">{file.error}</p>}
             </div>
-            {file.downloadUrl && (
+            {file.downloadUrl ? (
               <a
                 className="button button-small button-secondary file-action"
                 href={file.downloadUrl}
@@ -93,7 +125,27 @@ function FileList({
                 <ArrowDownToLine size={15} aria-hidden="true" />
                 保存文件
               </a>
-            )}
+            ) : view.role === 'sender' && retryable && onRetry ? (
+              <button
+                className="button button-small button-secondary file-action"
+                type="button"
+                data-testid={`retry-file-${file.id}`}
+                disabled={!canRetry}
+                onClick={() => onRetry(file.id)}
+              >
+                {file.status === 'skipped' || file.status === 'rejected' ? '重新发送' : '重试'}
+              </button>
+            ) : view.role === 'sender' && file.status === 'reselect' && onReselect ? (
+              <button
+                className="button button-small button-secondary file-action"
+                type="button"
+                data-testid={`reselect-file-${file.id}`}
+                disabled={view.phase === 'transferring'}
+                onClick={onReselect}
+              >
+                重新选择
+              </button>
+            ) : null}
           </li>
         );
       })}
@@ -103,7 +155,7 @@ function FileList({
 
 function phaseText(view: TransferView) {
   if (view.incoming) return '收到文件，请确认接收';
-  if (view.phase === 'transferring' && view.role === 'sender' && view.files.every((file) => file.status === 'pending')) return '等待对方接收文件';
+  if (view.phase === 'transferring' && view.role === 'sender' && !view.files.some((file) => file.status === 'sending')) return '等待对方接收文件';
   switch (view.phase) {
     case 'creating': return '正在创建房间';
     case 'joining': return '正在加入房间';
@@ -131,9 +183,12 @@ export default function App() {
   const [copyError, setCopyError] = useState('');
   const [navigationTarget, setNavigationTarget] = useState<string | null>(null);
   const [navigationError, setNavigationError] = useState<string | null>(null);
-  const [confirmAction, setConfirmAction] = useState<'end' | 'clear' | null>(null);
+  const [confirmAction, setConfirmAction] = useState<'end' | 'clear' | 'history' | null>(null);
   const [clearing, setClearing] = useState(false);
   const [dialogError, setDialogError] = useState('');
+  const [selectedIncoming, setSelectedIncoming] = useState<Set<string>>(() => new Set());
+  const [currentBatchIds, setCurrentBatchIds] = useState<string[]>([]);
+  const selectAll = useRef<HTMLInputElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const endDialog = useRef<HTMLDialogElement>(null);
   const keepFilesButton = useRef<HTMLButtonElement>(null);
@@ -148,6 +203,7 @@ export default function App() {
     setCopied(false);
     setCopiedLink(false);
     setCopyError('');
+    setCurrentBatchIds([]);
     if (!view.code) { setNavigationTarget(null); setNavigationError(null); }
   }, [view.code]);
   useEffect(() => {
@@ -186,9 +242,27 @@ export default function App() {
   const ended = view.phase === 'closed' || view.phase === 'error';
   const canSelect = !busy && !transferring && (!hasRoom || (view.role !== 'receiver' && !ended));
   const needsReselect = view.files.some((file) => file.status === 'reselect');
-  const canSend = view.phase === 'ready' && view.files.length > 0 && !needsReselect;
-  const hasRetry = view.files.some((file) => ['failed', 'cancelled', 'rejected'].includes(file.status));
+  const pendingFiles = view.files.filter((file) => file.status === 'pending');
+  const retryFiles = view.files.filter((file) => file.status === 'failed' || file.status === 'cancelled');
+  const pendingBatch = pendingFiles.slice(0, MAX_FILES);
+  const retryBatch = retryFiles.slice(0, MAX_FILES);
+  const canSend = view.phase === 'ready' && pendingBatch.length > 0;
+  const canRetryFiles = view.phase === 'ready' && retryBatch.length > 0;
+  const canClearHistory = !busy && !transferring && !view.incoming;
   const totalBytes = view.files.reduce((total, file) => total + file.size, 0);
+  const incomingKey = view.incomingIds.join('|');
+  const incomingFiles = view.files.filter((file) => view.incomingIds.includes(file.id));
+  const chosenFiles = incomingFiles.filter((file) => selectedIncoming.has(file.id));
+  const chosenBytes = chosenFiles.reduce((total, file) => total + file.size, 0);
+  const allChosen = incomingFiles.length > 0 && chosenFiles.length === incomingFiles.length;
+  const resultCounts = [
+    [view.role === 'sender' ? '对方已接收' : '已接收', view.files.filter((file) => file.status === 'received' || file.status === 'download-requested').length],
+    ['失败', view.files.filter((file) => file.status === 'failed').length],
+    ['已取消', view.files.filter((file) => file.status === 'cancelled').length],
+    ['未选择', view.files.filter((file) => file.status === 'skipped').length],
+    ['已拒收', view.files.filter((file) => file.status === 'rejected').length],
+  ] as const;
+  const resultSummary = resultCounts.filter(([, count]) => count > 0).map(([label, count]) => `${label} ${count}`).join(' · ');
   const hasReceivedFiles = view.role === 'receiver' && view.files.some((file) => file.downloadUrl);
   const hasVolatileFiles = view.role === 'receiver' && view.files.some((file) => file.downloadUrl && !file.recoverable);
   const canRetryConnection = hasRoom && ['reconnecting', 'error'].includes(view.phase);
@@ -199,8 +273,17 @@ export default function App() {
         : '等待发送方发送文件';
   const showTransferActions = (view.role === 'sender' && !transferring && !ended)
     || (view.role === 'receiver' && view.incoming && !ended)
+    || (view.role === 'receiver' && view.files.length > 0)
     || (transferring && !view.incoming)
     || ended || hasReceivedFiles || canRetryConnection;
+
+  useEffect(() => {
+    setSelectedIncoming(view.incoming ? new Set(view.incomingIds) : new Set());
+    if (view.incoming) setCurrentBatchIds(view.incomingIds);
+  }, [view.incoming, incomingKey]);
+  useEffect(() => {
+    if (selectAll.current) selectAll.current.indeterminate = chosenFiles.length > 0 && !allChosen;
+  }, [chosenFiles.length, allChosen]);
 
   useEffect(() => {
     if (!transferring && !hasVolatileFiles) return;
@@ -256,14 +339,15 @@ export default function App() {
 
   async function confirmDialogAction() {
     if (clearing) return;
-    if (confirmAction === 'clear') {
+    if (confirmAction === 'clear' || confirmAction === 'history') {
       setClearing(true);
       setDialogError('');
       try {
-        await engine.clearReceived();
+        if (confirmAction === 'history') await engine.clearHistory();
+        else await engine.clearReceived();
         setConfirmAction(null);
       } catch {
-        setDialogError('未能清除接收文件，请重试。');
+        setDialogError(confirmAction === 'history' ? '未能清除记录，请重试。' : '未能清除接收文件，请重试。');
       } finally {
         setClearing(false);
       }
@@ -289,15 +373,26 @@ export default function App() {
       {view.files.length > 0 ? (
         <div className="files-toolbar">
           <span className="muted">{view.files.length} 个文件 · {formatBytes(totalBytes)}</span>
-          <button
-            className="button button-small button-secondary"
-            type="button"
-            data-testid="reselect-files"
-            onClick={() => fileInput.current?.click()}
-            disabled={!canSelect}
-          >
-            {needsReselect ? '重新选择文件' : '重新选择'}
-          </button>
+          <div className="files-toolbar-actions">
+            <button
+              className="button button-small button-quiet"
+              type="button"
+              data-testid="clear-history"
+              disabled={!canClearHistory}
+              onClick={() => setConfirmAction('history')}
+            >
+              清除记录
+            </button>
+            <button
+              className="button button-small button-secondary"
+              type="button"
+              data-testid="reselect-files"
+              onClick={() => fileInput.current?.click()}
+              disabled={!canSelect}
+            >
+              {needsReselect ? '重新选择文件' : '添加文件'}
+            </button>
+          </div>
         </div>
       ) : (
         <div
@@ -368,7 +463,7 @@ export default function App() {
             <button className="icon-button" type="button" aria-label="关闭房间导航提示" onClick={() => setNavigationTarget(null)}><X size={17} aria-hidden="true" /></button>
           </div>
         )}
-        {view.notice && view.notice !== '等待对方接收。' && <p className="message message-notice" role="status">{view.notice}</p>}
+        {view.notice && !['等待对方接收。', '等待对方选择接收文件。'].includes(view.notice) && <p className="message message-notice" role="status">{view.notice}</p>}
 
         {!hasRoom ? (
           <div className="setup-grid">
@@ -480,7 +575,35 @@ export default function App() {
                 )}
               </div>
               {view.role === 'sender' && selector}
-              <FileList view={view} onDownload={(id) => engine.downloadRequested(id)} />
+              {view.incoming && (
+                <div className="receive-selection">
+                  <label className="select-all-control">
+                    <input
+                      ref={selectAll}
+                      type="checkbox"
+                      checked={allChosen}
+                      data-testid="select-all-files"
+                      onChange={(event) => setSelectedIncoming(event.target.checked ? new Set(view.incomingIds) : new Set())}
+                    />
+                    全选
+                  </label>
+                  <span className="muted" data-testid="receive-selection-summary">已选 {chosenFiles.length} / {incomingFiles.length} 个 · {formatBytes(chosenBytes)}</span>
+                </div>
+              )}
+              {resultSummary && <p className="transfer-summary" data-testid="transfer-summary" role="status">{resultSummary}</p>}
+              <FileList
+                view={view}
+                onDownload={(id) => engine.downloadRequested(id)}
+                selectedIds={selectedIncoming}
+                currentBatchIds={currentBatchIds}
+                onSelect={(id, checked) => setSelectedIncoming((previous) => {
+                  const next = new Set(previous);
+                  if (checked) next.add(id); else next.delete(id);
+                  return next;
+                })}
+                onRetry={(id) => void engine.send([id])}
+                onReselect={() => fileInput.current?.click()}
+              />
               {view.role === 'receiver' && view.files.length === 0 && (
                 <div className="waiting-files">{waitingText}</div>
               )}
@@ -499,15 +622,36 @@ export default function App() {
                 </button>
               )}
               {view.role === 'sender' && !transferring && !ended && (
-                <button
-                  className="button button-primary"
-                  type="button"
-                  data-testid="send-files"
-                  disabled={!canSend}
-                  onClick={() => void engine.send()}
-                >
-                  {hasRetry ? '重新发送' : '发送文件'}
-                </button>
+                <>
+                  {(pendingFiles.length > 0 || retryFiles.length === 0) && (
+                    <div className="batch-action">
+                      <button
+                        className="button button-primary"
+                        type="button"
+                        data-testid="send-files"
+                        disabled={!canSend}
+                        onClick={() => void engine.send(pendingBatch.map((file) => file.id))}
+                      >
+                        {pendingBatch.length > 0 ? `${pendingFiles.length > MAX_FILES ? `发送前 ${MAX_FILES} 个` : `发送 ${pendingBatch.length} 个文件`} · ${formatBytes(pendingBatch.reduce((total, file) => total + file.size, 0))}` : '发送文件'}
+                      </button>
+                      {pendingFiles.length > MAX_FILES && <span className="muted">其余 {pendingFiles.length - MAX_FILES} 个保留待发送</span>}
+                    </div>
+                  )}
+                  {retryFiles.length > 0 && (
+                    <div className="batch-action">
+                      <button
+                        className={`button ${pendingFiles.length > 0 ? 'button-secondary' : 'button-primary'}`}
+                        type="button"
+                        data-testid="retry-failed"
+                        disabled={!canRetryFiles}
+                        onClick={() => void engine.send(retryBatch.map((file) => file.id))}
+                      >
+                        {retryFiles.length > MAX_FILES ? `重试前 ${MAX_FILES} 个` : `重试未完成（${retryBatch.length}）`}
+                      </button>
+                      {retryFiles.length > MAX_FILES && <span className="muted">其余 {retryFiles.length - MAX_FILES} 个仍待重试</span>}
+                    </div>
+                  )}
+                </>
               )}
               {view.role === 'receiver' && view.incoming && !ended && (
                 <>
@@ -515,9 +659,10 @@ export default function App() {
                     className="button button-primary"
                     type="button"
                     data-testid="accept-transfer"
-                    onClick={() => void engine.accept()}
+                    disabled={chosenFiles.length === 0}
+                    onClick={() => void engine.accept(chosenFiles.map((file) => file.id))}
                   >
-                    接收文件
+                    接收 {chosenFiles.length} 个文件 · {formatBytes(chosenBytes)}
                   </button>
                   <button
                     className="button button-secondary"
@@ -540,14 +685,25 @@ export default function App() {
                 </button>
               )}
               {ended && <span className="muted">{view.phase === 'closed' ? '重新创建或加入房间后可继续传输。' : '可以重新连接，或重新开始。'}</span>}
-              {hasReceivedFiles && ['ready', 'closed', 'waiting-peer', 'reconnecting'].includes(view.phase) && (
+              {hasReceivedFiles && !view.incoming && ['ready', 'closed', 'waiting-peer', 'reconnecting'].includes(view.phase) && (
                 <button
                   className="button button-quiet"
                   type="button"
                   data-testid="clear-received"
                   onClick={() => setConfirmAction('clear')}
                 >
-                  {view.phase === 'closed' ? '清除已接收文件' : '接收下一批'}
+                  清除已接收文件
+                </button>
+              )}
+              {view.role === 'receiver' && view.files.length > 0 && !transferring && !view.incoming && (
+                <button
+                  className="button button-quiet"
+                  type="button"
+                  data-testid="clear-history"
+                  disabled={!canClearHistory}
+                  onClick={() => setConfirmAction('history')}
+                >
+                  清除记录
                 </button>
               )}
               {view.role === 'receiver' && view.files.some((file) => file.downloadUrl) && (
@@ -569,21 +725,21 @@ export default function App() {
         }}
         onClose={() => setConfirmAction(null)}
       >
-        <h2 id="end-heading">{confirmAction === 'clear' ? '清除本页接收文件？' : '离开房间？'}</h2>
-        <p id="end-description">{confirmAction === 'clear' ? '请先确认需要的文件已保存到设备。清除后，本页将无法再次下载这些文件。' : hasReceivedFiles ? '本页接收的文件将被清除。请确认已完成所需文件的保存。' : '当前传输将被取消。对方仍可留在房间中。'}</p>
+        <h2 id="end-heading">{confirmAction === 'history' ? '清除传输记录？' : confirmAction === 'clear' ? '清除本页接收文件？' : '离开房间？'}</h2>
+        <p id="end-description">{confirmAction === 'history' ? '待发送文件、全部传输记录和本页接收副本都将清除，无法撤销。已保存到设备的文件不受影响。' : confirmAction === 'clear' ? '请先确认需要的文件已保存到设备。清除后，本页将无法再次下载这些文件。' : hasReceivedFiles ? '本页接收的文件将被清除。请确认已完成所需文件的保存。' : '当前传输将被取消。对方仍可留在房间中。'}</p>
         {dialogError && <p className="dialog-error" role="alert">{dialogError}</p>}
         <div className="dialog-actions">
           <button ref={keepFilesButton} className="button button-secondary" type="button" disabled={clearing} onClick={() => setConfirmAction(null)}>
-            {hasReceivedFiles || confirmAction === 'clear' ? '继续保存' : '继续传输'}
+            {confirmAction === 'history' ? '保留记录' : hasReceivedFiles || confirmAction === 'clear' ? '继续保存' : '继续传输'}
           </button>
           <button
             className="button button-primary"
             type="button"
-            data-testid={confirmAction === 'clear' ? 'confirm-clear-received' : 'confirm-leave-room'}
+            data-testid={confirmAction === 'history' ? 'confirm-clear-history' : confirmAction === 'clear' ? 'confirm-clear-received' : 'confirm-leave-room'}
             disabled={clearing}
             onClick={() => void confirmDialogAction()}
           >
-            {clearing ? '正在清除…' : confirmAction === 'clear' ? '清除并继续' : '离开房间'}
+            {clearing ? '正在清除…' : confirmAction === 'history' ? '清除记录' : confirmAction === 'clear' ? '清除副本' : '离开房间'}
           </button>
         </div>
       </dialog>

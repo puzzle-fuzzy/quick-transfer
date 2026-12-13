@@ -13,6 +13,11 @@ interface TestAccess {
   view: TransferView;
   batch: string;
   active: unknown;
+  keyReady: boolean;
+  peerKeyReady: boolean;
+  batchWire: Map<string, string>;
+  batchLogicalIds: string[];
+  acceptedWireIds: Set<string>;
   cipher: unknown;
   control: (value: object) => Promise<void>;
   handleControl(value: Record<string, unknown>): Promise<void>;
@@ -33,6 +38,10 @@ function receiver(size = 0) {
   engines.push(engine);
   const access = engine as unknown as TestAccess;
   access.batch = "b".repeat(32);
+  access.keyReady = true; access.peerKeyReady = true;
+  access.batchWire = new Map([[id, id]]);
+  access.batchLogicalIds = [id];
+  access.acceptedWireIds = new Set([id]);
   access.view = {
     ...engine.getSnapshot(), phase: "transferring", role: "receiver", code: "12345678",
     mode: "relay",
@@ -83,7 +92,7 @@ describe("接收端异步操作与取消的竞态", () => {
     const abort = mock(async () => {});
     access.view.files[0].status = "receiving";
     access.active = {
-      info: access.view.files[0], hash: sha256.create(), bytes: 0, sinceAck: 0,
+      info: access.view.files[0], logicalId: id, hash: sha256.create(), bytes: 0, sinceAck: 0,
       sink: { write: async () => {}, abort, finish: () => { entered.resolve(); return finish.promise; } },
     };
     const finishing = access.handleControl({ type: "file-end", id, batch: access.batch, hash: hex(sha256(new Uint8Array(0))) });
@@ -103,7 +112,7 @@ describe("接收端异步操作与取消的竞态", () => {
     const entered = deferred<void>();
     access.view.files[0].status = "receiving";
     access.active = {
-      info: access.view.files[0], hash: sha256.create(), bytes: 0, sinceAck: 0,
+      info: access.view.files[0], logicalId: id, hash: sha256.create(), bytes: 0, sinceAck: 0,
       sink: { write: () => { entered.resolve(); return write.promise; }, abort: async () => {}, finish: async () => ({ url: "blob:x", dispose: async () => {} }) },
     };
     access.cipher = { decrypt: async () => ({ kind: 1, id, data: new Uint8Array([1, 2]) }), destroy: () => {} };

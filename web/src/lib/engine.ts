@@ -1,7 +1,7 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { SessionCipher } from './crypto';
 import { newDeviceName, validDeviceName } from './device-name';
-import { CHUNK_SIZE, decoder, encoder, formatBytes, hex, id, MAX_FILES, MAX_FILE_SIZE, safeName, validFiles, type FileInfo, type Lease, type Role } from './protocol';
+import { CHUNK_SIZE, decoder, encoder, formatBytes, hex, id, MAX_FILES, MAX_FILE_SIZE, MAX_HISTORY_FILES, safeName, validOfferFiles, type FileInfo, type Lease, type Role } from './protocol';
 import { cleanExpiredFiles, openSink, restoreStoredFile, type ReceiveSink } from './sink';
 import { forgetRoom, readRoom, writeRoom, type SavedRoom } from './session';
 import { readRoomRoute, syncRoomUrl } from './room-url';
@@ -9,10 +9,12 @@ export { formatBytes };
 
 export interface TransferFile extends FileInfo {
   progress: number;
-  status: 'pending' | 'sending' | 'receiving' | 'received' | 'download-requested' | 'failed' | 'cancelled' | 'rejected' | 'reselect';
+  status: 'pending' | 'sending' | 'receiving' | 'received' | 'download-requested' | 'failed' | 'cancelled' | 'rejected' | 'reselect' | 'skipped';
   downloadUrl?: string;
   error?: string;
+  errorCode?: string;
   recoverable?: boolean;
+  peerDeviceName?: string;
 }
 export interface TransferView {
   phase: 'idle' | 'creating' | 'joining' | 'restoring' | 'reconnecting' | 'waiting' | 'waiting-peer' | 'connecting' | 'ready' | 'transferring' | 'closed' | 'error';
@@ -24,24 +26,28 @@ export interface TransferView {
   mode: null | 'connecting' | 'direct' | 'relay';
   files: TransferFile[];
   incoming: boolean;
+  incomingIds: string[];
   error: string | null;
   notice: string | null;
 }
 interface ActiveFile {
   info: FileInfo;
+  logicalId: string;
   sink: ReceiveSink;
   hash: ReturnType<typeof sha256.create>;
   bytes: number;
   sinceAck: number;
 }
-const initial = (): TransferView => ({ phase: 'idle', role: null, code: '', expiresAt: 0, localDeviceName: '', peerDeviceName: null, mode: null, files: [], incoming: false, error: null, notice: null });
+const initial = (): TransferView => ({ phase: 'idle', role: null, code: '', expiresAt: 0, localDeviceName: '', peerDeviceName: null, mode: null, files: [], incoming: false, incomingIds: [], error: null, notice: null });
 const messages: Record<string, string> = {
   INVALID_CODE: '请输入 8 位房间码。', ROOM_NOT_FOUND: '房间不存在或已结束，请核对房间码。',
-  ROOM_EXPIRED: '房间已过期，请重新创建。', ROOM_FULL: '房间已有接收方，请创建新房间。',
+  ROOM_EXPIRED: '房间已过期，请重新创建。', ROOM_FULL: '房间已有两位成员，请稍后重试或创建新房间。',
   RATE_LIMITED: '操作过于频繁，请稍后再试。', SERVER_BUSY: '服务正忙，请稍后重试。',
   FILE_TOO_LARGE: '单个文件不能超过 300 MB。', TOO_MANY_FILES: '每批最多选择 32 个文件。',
   PEER_UNAVAILABLE: '对方尚未连接，或已离开房间。', UNAUTHORIZED: '房间连接已失效，请重新配对。',
   FORBIDDEN: '当前页面来源未获允许，请从配置的网站地址打开。',
+  ALREADY_RECEIVED: '对方保留的是此前副本，请重新选择作为新文件发送。',
+  FILE_READ_FAILED: '无法读取源文件，请重新选择后重试。', FILE_FAILED: '此文件未完成，请重试。',
   INTEGRITY_ERROR: '文件校验失败，请重新发送。', SAVE_UNAVAILABLE: '无法创建接收文件，请检查浏览器存储空间。',
 };
 function message(error: unknown): string {
@@ -70,6 +76,10 @@ export class TransferEngine {
   private accepted = false;
   private rejected = false;
   private manifestReady = false;
+  private batchWire = new Map<string, string>();
+  private batchLogicalIds: string[] = [];
+  private acceptedWireIds = new Set<string>();
+  private fileFailures = new Map<string, string>();
   private manifest: {id: string; size: number}[] = [];
   private readyFile = '';
   private completeFile = '';
@@ -78,6 +88,7 @@ export class TransferEngine {
   private discarding = false;
   private batch = '';
   private retired = new Set<string>();
+  private cleaning = false;
   private resources = new Map<string, () => Promise<void>>();
   private storageKeys = new Map<string, string>();
   private config = { stunUrls: [] as string[] };
@@ -112,7 +123,7 @@ export class TransferEngine {
     else {
       // 复制标签页会克隆 sessionStorage；先认领身份，才能获得可删除的接收文件句柄。
       this.pendingRestore = saved;
-      if (saved.lease.role === 'sender') this.view.files = saved.files.map(file => ({ ...file, status: 'reselect', progress: 0 }));
+      if (saved.lease.role === 'sender') this.view.files = saved.files.map(file => ({ ...file, status: this.completed(file) || file.errorCode === 'ALREADY_RECEIVED' ? file.status : 'reselect', progress: this.completed(file) ? file.size : 0 }));
       queueMicrotask(() => { void this.retryConnection(); });
     }
   }
@@ -129,11 +140,15 @@ export class TransferEngine {
   private file(fileId: string, patch: Partial<TransferFile>) {
     this.update({ files: this.view.files.map(file => file.id === fileId ? { ...file, ...patch } : file) }, Object.keys(patch).some(key => key !== 'progress'));
   }
+  private completed(file: { status: string }) { return file.status === 'received' || file.status === 'download-requested'; }
   private saveRoom() {
     if (!this.lease || this.restoringFiles) return;
     writeRoom({ version: 1, lease: this.lease, localDeviceName: this.view.localDeviceName, peerDeviceName: this.view.peerDeviceName, paired: this.paired, waitingForMember: this.waitingForMember, closed: this.view.phase === 'closed', savedAt: Date.now(), interrupted: this.view.phase === 'transferring' || this.view.incoming,
       files: this.view.files.map(file => ({ id: file.id, name: file.name, size: file.size,
-        status: this.view.role === 'sender' ? 'pending' : (file.downloadUrl ? (file.status === 'download-requested' ? 'download-requested' : 'received') : 'failed'),
+        status: file.status === 'sending' || file.status === 'receiving' ? 'failed' as const : file.status,
+        ...(file.error ? { error: file.error } : {}),
+        ...(file.errorCode ? { errorCode: file.errorCode } : {}),
+        ...(file.peerDeviceName ? { peerDeviceName: file.peerDeviceName } : {}),
         ...(this.storageKeys.has(file.id) ? { storageKey: this.storageKeys.get(file.id) } : {}),
       })),
     });
@@ -143,7 +158,7 @@ export class TransferEngine {
     const generation = this.generation;
     const files: TransferFile[] = [];
     for (const file of saved.files) {
-      if (saved.lease.role === 'sender') { files.push({ ...file, progress: 0, status: 'reselect' }); continue; }
+      if (saved.lease.role === 'sender') { files.push({ ...file, progress: this.completed(file) ? file.size : 0, status: this.completed(file) || file.errorCode === 'ALREADY_RECEIVED' ? file.status : 'reselect' }); continue; }
       if (file.storageKey && ['received', 'download-requested'].includes(file.status)) {
         try {
           const stored = await restoreStoredFile(file, file.storageKey);
@@ -154,7 +169,7 @@ export class TransferEngine {
           continue;
         } catch { /* 缓存缺失或存储不可用时如实要求重传，不伪造可保存入口。 */ }
       }
-      files.push({ ...file, progress: 0, status: 'failed', error: '此文件未保留完整接收副本，请让对方重新发送。' });
+      files.push({ ...file, progress: 0, status: this.completed(file) || file.status === 'pending' ? 'failed' : file.status, ...(this.completed(file) || file.status === 'pending' ? { error: '此文件未保留完整接收副本，请让对方重新发送。' } : {}) });
     }
     this.restoringFiles = false;
     if (generation !== this.generation) return;
@@ -163,16 +178,24 @@ export class TransferEngine {
   clearError = () => { this.update({ error: null, notice: null }); };
 
   selectFiles = (files: File[]) => {
-    if (this.view.role === 'receiver' || this.view.phase === 'transferring') return;
+    if (this.cleaning || this.view.role === 'receiver' || this.view.phase === 'transferring') return;
     if (files.length > MAX_FILES) { this.update({ error: messages.TOO_MANY_FILES }); return; }
     const valid = files.filter(file => file.size <= MAX_FILE_SIZE);
     if (valid.length === 0 && files.length > 0) { this.update({ error: messages.FILE_TOO_LARGE }); return; }
-    this.selected.clear();
-    const rows = valid.map(file => {
-      const fileId = id();
-      this.selected.set(fileId, file);
-      return { id: fileId, name: safeName(file.name), size: file.size, progress: 0, status: 'pending' as const };
-    });
+    const rows = [...this.view.files];
+    const used = new Set<string>();
+    const choices: [string, File][] = [];
+    for (const file of valid) {
+      const match = rows.find(row => !this.completed(row) && row.errorCode !== 'ALREADY_RECEIVED' && !used.has(row.id) && row.name === safeName(file.name) && row.size === file.size);
+      const fileId = match?.id ?? id();
+      used.add(fileId);
+      choices.push([fileId, file]);
+      const row: TransferFile = { id: fileId, name: safeName(file.name), size: file.size, progress: 0, status: 'pending' };
+      if (match) rows[rows.indexOf(match)] = row;
+      else rows.push(row);
+    }
+    if (rows.length > MAX_HISTORY_FILES) { this.update({ error: '最多保留 256 条结果，请先主动清理不再需要的记录。' }); return; }
+    for (const [fileId, file] of choices) this.selected.set(fileId, file);
     this.update({ files: rows, error: valid.length === files.length ? null : '超过 300 MB 的文件未加入，其他文件已保留。', notice: null });
   };
 
@@ -190,6 +213,7 @@ export class TransferEngine {
   };
   private async open(role: Role, code = '') {
     if (['creating', 'joining', 'restoring', 'transferring'].includes(this.view.phase)) return;
+    if (this.view.code) this.selected.clear();
     this.lease = null;
     this.paired = false;
     this.waitingForMember = false;
@@ -293,7 +317,7 @@ export class TransferEngine {
     this.json({ type: 'signal', data: { kind: 'hello', publicKey: cipher.publicKey } });
   }
   private selectedRows(): TransferFile[] {
-    return [...this.selected].map(([fileId, file]) => ({ id: fileId, name: safeName(file.name), size: file.size, progress: 0, status: 'pending' }));
+    return [...this.selected].map(([fileId, file]) => this.view.files.find(row => row.id === fileId) ?? ({ id: fileId, name: safeName(file.name), size: file.size, progress: 0, status: 'pending' }));
   }
   private json(value: object) {
     if (this.socket?.readyState !== WebSocket.OPEN) throw new Error('PEER_UNAVAILABLE');
@@ -331,7 +355,7 @@ export class TransferEngine {
         this.paired = false;
         this.waitingForMember = true;
         this.resetPeer('对方已离开，房间仍保留，可以邀请新成员。');
-        this.update({ phase: 'waiting-peer', ...(this.view.role === 'sender' && this.selected.size ? { files: this.selectedRows() } : {}) });
+        this.update({ phase: 'waiting-peer' });
         break;
       case 'room-closed': this.endRemote('房间已结束，已接收文件仍可保存。'); break;
       case 'member-expired': this.endRemote('你的房间身份已过期，已接收文件仍可保存。其他在线成员可继续使用房间。'); break;
@@ -481,10 +505,38 @@ export class TransferEngine {
     return send;
   }
   private control(data: Record<string, unknown>) {
-    const value = ['offer', 'accept', 'reject', 'file-start', 'file-ready', 'progress', 'file-end', 'complete', 'cancel'].includes(data.type as string) ? { ...data, batch: this.batch } : data;
+    const value = ['offer', 'accept', 'reject', 'file-start', 'file-ready', 'progress', 'file-end', 'complete', 'file-failed', 'cancel'].includes(data.type as string) ? { ...data, batch: this.batch } : data;
     return this.frame(0, '', encoder.encode(JSON.stringify(value)));
   }
 
+  private retire(wireId: string) {
+    this.retired.add(wireId);
+    while (this.retired.size > 2048) this.retired.delete(this.retired.values().next().value!);
+  }
+  private async failFile(wireId: string, error: unknown, notify = true) {
+    const logicalId = this.batchWire.get(wireId);
+    if (!logicalId) return;
+    const explanation = message(error);
+    this.fileFailures.set(wireId, explanation);
+    this.retire(wireId);
+    const active = this.active;
+    if (active?.info.id === wireId) { this.active = null; void active.sink.abort(); }
+    const row = this.view.files.find(file => file.id === logicalId);
+    if (row && !this.completed(row) && row.status !== 'skipped') this.file(logicalId, { status: 'failed', error: explanation, errorCode: error instanceof Error ? error.message.slice(0, 80) : 'FILE_FAILED' });
+    this.wake();
+    if (notify && this.socket?.readyState === WebSocket.OPEN) await this.control({ type: 'file-failed', id: wireId, error: error instanceof Error && ['INTEGRITY_ERROR', 'SAVE_UNAVAILABLE', 'FILE_READ_FAILED', 'NOT_SELECTED'].includes(error.message) ? error.message : 'FILE_FAILED' });
+    this.finishBatch();
+  }
+  private finishBatch() {
+    if (this.view.phase !== 'transferring' || this.view.incoming || this.active || !this.batchLogicalIds.length) return;
+    const rows = this.view.files.filter(file => this.batchLogicalIds.includes(file.id));
+    if (rows.some(file => ['pending', 'sending', 'receiving'].includes(file.status))) return;
+    const successes = rows.filter(file => this.completed(file)).length;
+    const failures = rows.filter(file => file.status === 'failed').length;
+    const skipped = rows.filter(file => file.status === 'skipped' || file.status === 'rejected').length;
+    const remaining = this.view.files.filter(file => !this.batchLogicalIds.includes(file.id) && this.selected.has(file.id) && ['pending', 'failed', 'cancelled'].includes(file.status)).length;
+    this.update({ phase: 'ready', incomingIds: [], notice: `本批已接收 ${successes} 个${failures ? `，失败 ${failures} 个` : ''}${skipped ? `，未接收 ${skipped} 个` : ''}${remaining ? `，另有 ${remaining} 项待发送` : ''}。` });
+  }
   private async packet(bytes: Uint8Array<ArrayBuffer>) {
     if (!this.cipher) return;
     const generation = this.generation;
@@ -493,27 +545,35 @@ export class TransferEngine {
     let decoded: Awaited<ReturnType<SessionCipher['decrypt']>>;
     try { decoded = await cipher.decrypt(bytes); }
     catch (error) { if (cipher !== this.cipher || generation !== this.generation) return; throw error; }
-    if (generation !== this.generation || cipher !== this.cipher) return;
-    if (!decoded) return;
+    if (generation !== this.generation || cipher !== this.cipher || !decoded) return;
     if (decoded.kind === 0) { await this.handleControl(JSON.parse(decoder.decode(decoded.data))); return; }
     if (this.discarding || operation !== this.operation || this.retired.has(decoded.id)) return;
+    // 未勾选项即使被对方主动发送，也不允许创建或写入接收文件。
+    if (!this.acceptedWireIds.has(decoded.id)) return;
     const active = this.active;
-    if (!active || active.info.id !== decoded.id || active.bytes + decoded.data.length > active.info.size) throw new Error('INTEGRITY_ERROR');
+    if (!active || active.info.id !== decoded.id) { await this.failFile(decoded.id, new Error('INTEGRITY_ERROR')); return; }
+    if (active.bytes + decoded.data.length > active.info.size) { await this.failFile(decoded.id, new Error('INTEGRITY_ERROR')); return; }
     try { await active.sink.write(decoded.data); }
-    catch (error) { if (generation !== this.generation || operation !== this.operation || this.active !== active) return; throw error; }
+    catch (error) {
+      if (generation !== this.generation || operation !== this.operation || this.active !== active) return;
+      await this.failFile(decoded.id, error);
+      return;
+    }
     if (generation !== this.generation || operation !== this.operation || this.active !== active) return;
     active.hash.update(decoded.data);
     active.bytes += decoded.data.length;
     active.sinceAck += decoded.data.length;
-    this.file(active.info.id, { progress: active.bytes });
+    this.file(active.logicalId, { progress: active.bytes });
     if (active.sinceAck >= CHUNK_SIZE * 8 || active.bytes === active.info.size) {
       active.sinceAck = 0;
       await this.control({ type: 'progress', id: active.info.id, bytes: active.bytes });
     }
   }
   private async handleControl(value: Record<string, unknown>) {
-    if (['accept', 'reject', 'file-start', 'file-ready', 'progress', 'file-end', 'complete', 'cancel'].includes(value.type as string) && value.batch !== this.batch) return;
-    if (this.discarding && ['file-start', 'file-ready', 'file-end', 'progress', 'complete', 'accept'].includes(value.type as string)) return;
+    const scoped = ['accept', 'reject', 'file-start', 'file-ready', 'progress', 'file-end', 'complete', 'file-failed', 'cancel'];
+    if (scoped.includes(value.type as string) && value.batch !== this.batch) return;
+    if (this.discarding && ['file-start', 'file-ready', 'file-end', 'progress', 'complete', 'accept', 'file-failed'].includes(value.type as string)) return;
+    if (typeof value.id === 'string' && this.retired.has(value.id) && ['file-start', 'file-ready', 'progress', 'file-end', 'complete'].includes(value.type as string)) return;
     switch (value.type) {
       case 'device':
         if (!validDeviceName(value.name)) throw new Error('INVALID_REQUEST');
@@ -527,48 +587,95 @@ export class TransferEngine {
         this.refreshReady();
         break;
       case 'offer': {
-        const generation = this.generation;
-        const operation = this.operation;
-        if (this.view.role !== 'receiver' || !this.keyReady || !this.peerKeyReady || !validFiles(value.files)) throw new Error('INVALID_REQUEST');
+        if (this.view.role !== 'receiver' || !this.keyReady || !this.peerKeyReady || !validOfferFiles(value.files)) throw new Error('INVALID_REQUEST');
         if (this.active || this.view.phase === 'transferring' || this.view.incoming) throw new Error('INVALID_REQUEST');
         const files = value.files;
         if (typeof value.batch !== 'string' || !/^[a-f0-9]{32}$/.test(value.batch) || files.some(file => this.retired.has(file.id))) throw new Error('INVALID_REQUEST');
         if (files.length !== this.manifest.length || files.some((file, index) => file.id !== this.manifest[index].id || file.size !== this.manifest[index].size)) throw new Error('INVALID_REQUEST');
         this.batch = value.batch;
-        if (this.view.files.some(file => file.downloadUrl)) {
-          await this.control({ type: 'reject', reason: 'SAVE_PREVIOUS' });
-          this.update({ notice: '请先保存上一批文件并选择“接收下一批”，再让对方重新发送。' });
+        if (this.cleaning) { await this.control({ type: 'reject', reason: 'BUSY' }); return; }
+        const newCount = files.filter(file => !this.view.files.some(row => row.id === file.logicalId)).length;
+        if (this.view.files.length + newCount > MAX_HISTORY_FILES) {
+          await this.control({ type: 'reject', reason: 'HISTORY_FULL' });
+          this.update({ notice: '结果已达到 256 条，请保存所需文件并主动清理记录后再接收。' });
           return;
         }
-        await this.cleanResources();
-        if (generation !== this.generation || operation !== this.operation) return;
+        const duplicates = files.filter(file => this.view.files.some(row => row.id === file.logicalId && this.completed(row)));
+        if (duplicates.length) {
+          await this.control({ type: 'reject', reason: 'ALREADY_RECEIVED', ids: duplicates.map(file => file.id) });
+          this.update({ notice: '此前已接收的副本仍保留；如需发送新内容，请对方添加为新文件。' });
+          return;
+        }
+        const rows = [...this.view.files];
+        this.batchWire = new Map(files.map(file => [file.id, file.logicalId]));
+        this.batchLogicalIds = files.map(file => file.logicalId);
+        this.acceptedWireIds.clear(); this.fileFailures.clear();
         this.discarding = false;
-        this.update({ files: files.map(file => ({ ...file, name: safeName(file.name), progress: 0, status: 'pending' })), incoming: true, error: null, notice: null });
+        const incomingIds: string[] = [];
+        for (const file of files) {
+          const prior = rows.find(row => row.id === file.logicalId);
+          if (prior && (prior.name !== safeName(file.name) || prior.size !== file.size)) throw new Error('INVALID_REQUEST');
+          const row: TransferFile = { id: file.logicalId, name: safeName(file.name), size: file.size, progress: 0, status: 'pending', ...(this.view.peerDeviceName ? { peerDeviceName: this.view.peerDeviceName } : {}) };
+          if (prior) rows[rows.indexOf(prior)] = row;
+          else rows.push(row);
+          incomingIds.push(file.logicalId);
+        }
+        this.update({ files: rows, incoming: incomingIds.length > 0, incomingIds, error: null, notice: null });
         break;
       }
-      case 'accept': this.accepted = true; this.wake(); break;
-      case 'reject':
-        this.rejected = true;
-        this.update({ notice: value.reason === 'SAVE_PREVIOUS' ? '对方尚有未保存文件，请稍后重新发送。' : '对方已拒绝接收。', files: this.view.files.map(file => ({ ...file, status: 'rejected' })), phase: 'ready' });
+      case 'accept': {
+        if (this.view.role !== 'sender' || !Array.isArray(value.ids)) throw new Error('INVALID_REQUEST');
+        const ids = value.ids as unknown[];
+        if (ids.length > this.batchWire.size || new Set(ids).size !== ids.length || ids.some(wire => typeof wire !== 'string' || !this.batchWire.has(wire))) throw new Error('INVALID_REQUEST');
+        this.acceptedWireIds = new Set(ids as string[]);
+        for (const [wire, logical] of this.batchWire) {
+          if (!this.acceptedWireIds.has(wire)) this.file(logical, { status: 'skipped' });
+        }
+        this.accepted = true; this.wake();
         break;
+      }
+      case 'reject': {
+        this.rejected = true;
+        if (value.reason === 'ALREADY_RECEIVED') {
+          if (!Array.isArray(value.ids) || value.ids.some(wire => typeof wire !== 'string' || !this.batchWire.has(wire))) throw new Error('INVALID_REQUEST');
+          for (const wire of value.ids as string[]) {
+            const logical = this.batchWire.get(wire)!;
+            this.selected.delete(logical);
+            this.file(logical, { status: 'reselect', errorCode: 'ALREADY_RECEIVED', error: messages.ALREADY_RECEIVED });
+          }
+          this.update({ phase: 'ready', notice: messages.ALREADY_RECEIVED });
+        } else {
+          this.update({ notice: value.reason === 'HISTORY_FULL' ? '对方结果记录已满，请稍后重试。' : value.reason === 'BUSY' ? '对方正在清理文件，请稍后重试。' : '对方已拒绝接收。', files: this.view.files.map(file => this.batchLogicalIds.includes(file.id) && !this.completed(file) ? { ...file, status: 'rejected' } : file), phase: 'ready' });
+        }
+        break;
+      }
       case 'file-start': {
         const generation = this.generation;
         const operation = this.operation;
+        const wire = String(value.id);
+        const logical = this.batchWire.get(wire);
+        if (!logical) throw new Error('INVALID_REQUEST');
+        if (!this.acceptedWireIds.has(wire)) { this.retire(wire); await this.control({ type: 'file-failed', id: wire, error: 'NOT_SELECTED' }); return; }
         if (this.view.role !== 'receiver' || this.view.phase !== 'transferring' || this.active) throw new Error('INVALID_REQUEST');
-        const info = this.view.files.find(file => file.id === value.id && file.status === 'pending');
-        if (!info) throw new Error('INVALID_REQUEST');
-        const sink = await openSink(info);
-        if (generation !== this.generation || operation !== this.operation || this.discarding || this.view.phase !== 'transferring') { await sink.abort(); return; }
-        this.active = { info, sink, hash: sha256.create(), bytes: 0, sinceAck: 0 };
-        this.file(info.id, { status: 'receiving' });
-        await this.control({ type: 'file-ready', id: info.id });
+        const row = this.view.files.find(file => file.id === logical && file.status === 'pending');
+        if (!row) { await this.failFile(wire, new Error('INVALID_REQUEST')); return; }
+        const info = { id: wire, name: row.name, size: row.size };
+        let sink: ReceiveSink;
+        try { sink = await openSink(info); }
+        catch (error) { if (generation === this.generation && operation === this.operation) await this.failFile(wire, error); return; }
+        if (generation !== this.generation || operation !== this.operation || this.discarding || this.view.phase !== 'transferring' || this.retired.has(wire)) { await sink.abort(); return; }
+        this.active = { info, logicalId: logical, sink, hash: sha256.create(), bytes: 0, sinceAck: 0 };
+        this.file(logical, { status: 'receiving' });
+        await this.control({ type: 'file-ready', id: wire });
         break;
       }
       case 'file-ready': this.readyFile = String(value.id); this.wake(); break;
       case 'progress': {
-        const file = this.view.files.find(file => file.id === value.id);
+        const wire = String(value.id);
+        const logical = this.batchWire.get(wire);
+        const file = this.view.files.find(file => file.id === logical);
         if (this.view.role !== 'sender' || !file || !Number.isSafeInteger(value.bytes) || (value.bytes as number) < 0 || (value.bytes as number) > file.size) throw new Error('INVALID_REQUEST');
-        this.acknowledgements.set(file.id, value.bytes as number);
+        this.acknowledgements.set(wire, value.bytes as number);
         this.file(file.id, { progress: value.bytes as number });
         break;
       }
@@ -576,62 +683,89 @@ export class TransferEngine {
         const generation = this.generation;
         const operation = this.operation;
         const active = this.active;
-        if (!active || value.id !== active.info.id || active.bytes !== active.info.size || hex(active.hash.digest()) !== value.hash) throw new Error('INTEGRITY_ERROR');
+        const wire = String(value.id);
+        if (!active || wire !== active.info.id) { if (this.batchWire.has(wire)) await this.failFile(wire, new Error('INTEGRITY_ERROR')); return; }
+        if (active.bytes !== active.info.size || hex(active.hash.digest()) !== value.hash) { await this.failFile(wire, new Error('INTEGRITY_ERROR')); return; }
         let stored: Awaited<ReturnType<ReceiveSink['finish']>>;
         try { stored = await active.sink.finish(); }
-        catch (error) { if (generation !== this.generation || operation !== this.operation || this.active !== active) return; throw error; }
+        catch (error) { if (generation === this.generation && operation === this.operation && this.active === active) await this.failFile(wire, error); return; }
         if (generation !== this.generation || operation !== this.operation || this.active !== active) { await stored.dispose(); return; }
-        this.resources.set(active.info.id, stored.dispose);
-        if (stored.storageKey) this.storageKeys.set(active.info.id, stored.storageKey);
+        this.resources.set(active.logicalId, stored.dispose);
+        if (stored.storageKey) this.storageKeys.set(active.logicalId, stored.storageKey);
         this.active = null;
-        this.file(active.info.id, { status: 'received', progress: active.info.size, downloadUrl: stored.url, recoverable: Boolean(stored.storageKey) });
-        await this.control({ type: 'complete', id: active.info.id });
-        if (this.view.files.every(file => file.status === 'received' || file.status === 'download-requested')) this.update({ phase: 'ready', notice: '文件已接收，请保存到设备。' });
+        this.file(active.logicalId, { status: 'received', progress: active.info.size, downloadUrl: stored.url, recoverable: Boolean(stored.storageKey), error: undefined });
+        await this.control({ type: 'complete', id: wire });
+        this.finishBatch();
         break;
       }
       case 'complete': this.completeFile = String(value.id); this.wake(); break;
-      case 'cancel': this.stopTransfer('传输已取消。'); break;
+      case 'file-failed': await this.failFile(String(value.id), new Error(typeof value.error === 'string' ? value.error : 'FILE_FAILED'), false); break;
+      case 'cancel': this.stopTransfer('本次传输已取消，房间和已接收文件仍保留。'); break;
       default: throw new Error('INVALID_REQUEST');
     }
   }
 
-  send = async () => {
-    if (this.view.role !== 'sender' || this.view.phase !== 'ready') return;
-    if (this.selected.size === 0) { this.update({ error: '请先选择文件。' }); return; }
+  send = async (ids?: string[]) => {
+    if (this.view.role !== 'sender' || this.view.phase !== 'ready' || !this.keyReady || !this.peerKeyReady) return;
+    const requested = ids ? new Set(ids) : null;
+    const eligible = this.view.files.filter(row => !this.completed(row) && this.selected.has(row.id) && (requested ? requested.has(row.id) : ['pending', 'failed', 'cancelled'].includes(row.status)));
+    const rows = requested ? eligible : eligible.slice(0, MAX_FILES);
+    if (!rows.length) { this.update({ error: '请先选择待发送或需要重试的文件。' }); return; }
+    if (rows.length > MAX_FILES) { this.update({ error: messages.TOO_MANY_FILES }); return; }
     const operation = ++this.operation;
     this.batch = id();
     this.discarding = false;
-    this.selected = new Map([...this.selected.values()].map(file => [id(), file]));
+    this.batchWire = new Map(rows.map(row => [id(), row.id]));
+    this.batchLogicalIds = rows.map(row => row.id);
+    this.acceptedWireIds.clear(); this.fileFailures.clear();
     this.accepted = false; this.rejected = false; this.manifestReady = false;
     this.readyFile = ''; this.completeFile = ''; this.acknowledgements.clear();
-    this.update({ phase: 'transferring', files: this.selectedRows(), error: null, notice: '等待对方接收。' });
+    const logicalIds = new Set(this.batchLogicalIds);
+    this.update({ phase: 'transferring', incomingIds: [], files: this.view.files.map(row => logicalIds.has(row.id) ? { ...row, status: 'pending', progress: 0, error: undefined, peerDeviceName: this.view.peerDeviceName ?? undefined } : row), error: null, notice: '等待对方选择接收文件。' });
     try {
-      this.json({ type: 'manifest', files: this.view.files.map(({ id, size }) => ({ id, size })) });
+      const offer = [...this.batchWire].map(([wire, logical]) => { const row = rows.find(file => file.id === logical)!; return { id: wire, logicalId: logical, name: row.name, size: row.size }; });
+      this.json({ type: 'manifest', files: offer.map(({ id, size }) => ({ id, size })) });
       await this.waitFor(() => this.manifestReady, operation);
-      await this.control({ type: 'offer', files: this.view.files.map(({ id, name, size }) => ({ id, name, size })) });
+      await this.control({ type: 'offer', files: offer });
       await this.waitFor(() => this.accepted || this.rejected, operation, 120_000);
       if (this.rejected) return;
       this.update({ notice: null });
-      for (const [fileId, file] of this.selected) {
+      for (const [wire, logical] of this.batchWire) {
+        if (!this.acceptedWireIds.has(wire)) continue;
         this.checkOperation(operation);
-        this.file(fileId, { status: 'sending' });
+        const file = this.selected.get(logical)!;
+        this.file(logical, { status: 'sending' });
         this.readyFile = ''; this.completeFile = '';
-        await this.control({ type: 'file-start', id: fileId });
-        await this.waitFor(() => this.readyFile === fileId, operation);
-        const hash = sha256.create();
-        for (let offset = 0; offset < file.size; offset += CHUNK_SIZE) {
+        try {
+          await this.control({ type: 'file-start', id: wire });
+          await this.waitFor(() => this.readyFile === wire || this.fileFailures.has(wire), operation);
+          if (this.fileFailures.has(wire)) continue;
+          const hash = sha256.create();
+          for (let offset = 0; offset < file.size; offset += CHUNK_SIZE) {
+            this.checkOperation(operation);
+            if (this.fileFailures.has(wire)) break;
+            let bytes: Uint8Array<ArrayBuffer>;
+            try { bytes = new Uint8Array(await file.slice(offset, offset + CHUNK_SIZE).arrayBuffer()); }
+            catch { throw new Error('FILE_READ_FAILED'); }
+            this.checkOperation(operation);
+            if (this.fileFailures.has(wire)) break;
+            hash.update(bytes);
+            await this.frame(1, wire, bytes, this.view.mode === 'direct');
+            const total = offset + bytes.length;
+            if (total % (CHUNK_SIZE * 8) === 0 || total === file.size) await this.waitFor(() => (this.acknowledgements.get(wire) ?? 0) >= total || this.fileFailures.has(wire), operation);
+          }
+          if (this.fileFailures.has(wire)) continue;
+          await this.control({ type: 'file-end', id: wire, hash: hex(hash.digest()) });
+          await this.waitFor(() => this.completeFile === wire || this.fileFailures.has(wire), operation);
+          if (!this.fileFailures.has(wire)) this.file(logical, { status: 'received', progress: file.size });
+        } catch (error) {
           this.checkOperation(operation);
-          const bytes = new Uint8Array(await file.slice(offset, offset + CHUNK_SIZE).arrayBuffer());
-          hash.update(bytes);
-          await this.frame(1, fileId, bytes, this.view.mode === 'direct');
-          const total = offset + bytes.length;
-          if (total % (CHUNK_SIZE * 8) === 0 || total === file.size) await this.waitFor(() => (this.acknowledgements.get(fileId) ?? 0) >= total, operation);
+          const code = error instanceof Error ? error.message : '';
+          if (['PEER_UNAVAILABLE', 'STOPPED'].includes(code) || this.socket?.readyState !== WebSocket.OPEN) throw error;
+          await this.failFile(wire, error);
         }
-        await this.control({ type: 'file-end', id: fileId, hash: hex(hash.digest()) });
-        await this.waitFor(() => this.completeFile === fileId, operation);
-        this.file(fileId, { status: 'received', progress: file.size });
       }
-      this.update({ phase: 'ready', notice: '对方已接收全部文件。' });
+      this.finishBatch();
     } catch (error) {
       if (operation === this.operation) {
         this.stopTransfer(message(error), true);
@@ -639,21 +773,26 @@ export class TransferEngine {
       }
     }
   };
-  accept = async () => {
-    if (!this.view.incoming || !this.keyReady || !this.peerKeyReady) return;
-    if (typeof navigator.storage?.getDirectory !== 'function' && this.view.files.reduce((sum, file) => sum + file.size, 0) > MAX_FILE_SIZE) {
-      this.update({ error: '此浏览器使用内存接收，请将每批总量控制在 300 MB 内，或使用支持浏览器文件存储的浏览器。' });
-      return;
-    }
+  accept = async (ids?: string[]) => {
+    if (this.view.role !== 'receiver' || !this.view.incoming || !this.keyReady || !this.peerKeyReady) return;
+    const chosen = new Set(ids ?? this.view.incomingIds);
+    if ([...chosen].some(logical => !this.view.incomingIds.includes(logical))) { this.update({ error: '接收选择已变化，请重新选择。' }); return; }
+    const selected = this.view.files.filter(file => chosen.has(file.id));
+    const memoryBytes = this.view.files.filter(file => file.downloadUrl && !file.recoverable).reduce((sum, file) => sum + file.size, 0) + selected.reduce((sum, file) => sum + file.size, 0);
+    if (typeof navigator.storage?.getDirectory !== 'function' && memoryBytes > MAX_FILE_SIZE) { this.update({ error: '此浏览器使用内存接收，未清理文件与本次选择总量不能超过 300 MB。请保存并主动清理已接收文件。' }); return; }
     try {
       this.discarding = false;
-      this.update({ incoming: false, phase: 'transferring', error: null, notice: null });
-      await this.control({ type: 'accept' });
+      this.acceptedWireIds = new Set([...this.batchWire].filter(([, logical]) => chosen.has(logical)).map(([wire]) => wire));
+      const incoming = new Set(this.view.incomingIds);
+      this.update({ incoming: false, incomingIds: [], phase: 'transferring', files: this.view.files.map(row => incoming.has(row.id) && !chosen.has(row.id) ? { ...row, status: 'skipped' } : row), error: null, notice: null });
+      await this.control({ type: 'accept', ids: [...this.acceptedWireIds] });
+      this.finishBatch();
     } catch (error) { this.fail(error); }
   };
   reject = () => {
     if (!this.view.incoming) return;
-    this.update({ incoming: false, files: this.view.files.map(file => ({ ...file, status: 'rejected' })), notice: '已拒绝接收。' });
+    const incoming = new Set(this.view.incomingIds);
+    this.update({ incoming: false, incomingIds: [], files: this.view.files.map(file => incoming.has(file.id) ? { ...file, status: 'rejected' } : file), notice: '已拒绝接收。' });
     void this.control({ type: 'reject' }).catch(error => this.fail(error));
   };
   cancel = () => this.cancelWithNotice('传输已取消，可以重新发送。');
@@ -664,18 +803,28 @@ export class TransferEngine {
   private stopTransfer(notice: string, failed = false) {
     this.operation++;
     this.discarding = true;
-    for (const file of this.view.files) this.retired.add(file.id);
-    while (this.retired.size > 1024) this.retired.delete(this.retired.values().next().value!);
+    for (const wire of this.batchWire.keys()) this.retire(wire);
     if (this.active) { void this.active.sink.abort(); this.active = null; }
-    this.update({ phase: this.keyReady && this.peerKeyReady ? 'ready' : this.view.phase, incoming: false, notice, files: this.view.files.map(file => ['pending', 'sending', 'receiving'].includes(file.status) ? { ...file, status: failed ? 'failed' : 'cancelled', ...(failed ? { error: notice } : {}) } : file) });
+    this.update({ phase: this.keyReady && this.peerKeyReady ? 'ready' : this.view.phase, incoming: false, incomingIds: [], notice, files: this.view.files.map(file => this.batchLogicalIds.includes(file.id) && ['pending', 'sending', 'receiving'].includes(file.status) ? { ...file, status: failed ? 'failed' : 'cancelled', ...(failed ? { error: notice } : {}) } : file) });
   }
   downloadRequested = (fileId: string) => { this.file(fileId, { status: 'download-requested' }); };
   clearReceived = async () => {
-    if (this.view.role !== 'receiver' || !['ready', 'closed', 'waiting-peer', 'reconnecting'].includes(this.view.phase)) return;
+    if (this.cleaning || this.view.role !== 'receiver' || !['ready', 'closed', 'waiting-peer', 'reconnecting'].includes(this.view.phase) || this.view.incoming) return;
     const generation = this.generation;
     const operation = this.operation;
-    await this.cleanResources();
-    if (generation === this.generation && operation === this.operation) this.update({ files: [], incoming: false, notice: '接收记录已清除，可以让对方发送下一批。' });
+    this.cleaning = true;
+    try { await this.cleanResources(); } finally { this.cleaning = false; }
+    if (generation === this.generation && operation === this.operation) this.update({ files: this.view.files.filter(file => !this.completed(file)), incoming: false, incomingIds: [], notice: '已接收文件与副本已主动清除，其他结果仍保留。' });
+  };
+  clearHistory = async () => {
+    if (this.cleaning || ['transferring', 'creating', 'joining', 'restoring'].includes(this.view.phase) || this.view.incoming) return;
+    const generation = this.generation;
+    const operation = this.operation;
+    this.cleaning = true;
+    try { await this.cleanResources(); } finally { this.cleaning = false; }
+    if (generation !== this.generation || operation !== this.operation) return;
+    this.selected.clear();
+    this.update({ files: [], incomingIds: [], notice: '结果记录已主动清除。' });
   };
   private checkOperation(operation: number) { if (operation !== this.operation || !this.socket) throw new Error('STOPPED'); }
   private waitFor(predicate: () => boolean, operation: number, timeout = 30_000): Promise<void> {
@@ -716,6 +865,7 @@ export class TransferEngine {
     this.keyReady = false; this.peerKeyReady = false;
     this.candidates = [];
     this.discarding = false; this.batch = ''; this.retired.clear();
+    this.batchWire.clear(); this.batchLogicalIds = []; this.acceptedWireIds.clear(); this.fileFailures.clear();
     if (this.active) { void this.active.sink.abort(); this.active = null; }
     this.output = Promise.resolve();
   }
@@ -744,7 +894,8 @@ export class TransferEngine {
     forgetRoom();
     syncRoomUrl(null);
     this.disconnect(true);
-    this.update({ ...initial(), files: this.selectedRows() });
+    this.selected.clear();
+    this.update(initial());
   };
   dispose = () => { this.disconnect(false); };
 }
