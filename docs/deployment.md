@@ -64,6 +64,10 @@ bun web/e2e/production-smoke.ts
 
 ## GitHub 同步状态
 
-目标归属为 `yxswy57/quick-transfer`，新仓库使用私有；当前本机 CLI 登录 `puzzle-fuzzy`，连接器和 CLI 均无法访问目标仓库，尚不能据此判断目标不存在。已请求用户补充 `yxswy57` 登录，未在其他账号创建仓库，未配置虚假已推送状态。当前 `main` 无 Actions 工作流，没有需要迁移的现有 workflow；后续工作流仅允许在 `prod` 且由 push 到 `prod` 触发，具体协作规则见 `development-guide.md`。
+2026-12-14 用户完成登录后，实际核对 GitHub CLI 当前账号为 `yxswy57`、Git 协议为 HTTPS。已创建私有仓库 [yxswy57/quick-transfer](https://github.com/yxswy57/quick-transfer)，本机 `origin` 指向 `https://github.com/yxswy57/quick-transfer.git`，默认分支为 `main`，当前账号具有 ADMIN 权限。
+
+首次正常推送保留了从初始化到 `69fc1392aa3582524cb6382db392dae50fdeeb15` 的全部 45 个提交，并建立本地 `main` 对 `origin/main` 的跟踪；本同步说明作为后续中文提交继续正常推送，不强推或重写历史。该次推送不重新部署线上应用，生产仍为 `0.1.1` / `53780fceae5d8b9dd85f5aaf20cfc09326521e83`。
+
+当前及历史均无 Actions 工作流，没有需要迁移的现有 workflow，也未创建占位工作流或 `prod` 分支。后续工作流仅允许在 `prod` 且由 push 到 `prod` 触发，`main` 不保留工作流，具体协作规则见 `development-guide.md`。
 
 当前快传继续免登录，未接入共享认证；以后出现账户需求时，以独立 `auth-service` 接入约定和实际验证为准，各项目保留自身数据权限，不向所有子域共享 Cookie、令牌或房间密钥。后续桌面端统一使用 Tauri 2，并须完成真实生产包的一键升级及按支持平台验证；当前没有桌面工程或更新产物。
