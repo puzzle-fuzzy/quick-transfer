@@ -4,7 +4,8 @@
 
 ## 已确定的方向
 
-- 新建独立项目，当前仓库根目录为 `/Users/yxswy/Documents/yxswy57`。
+- `yxswy57` 是项目总目录，不是项目名称，也不初始化为总仓库。
+- 新建独立项目 `quick-transfer`，仓库根目录为 `/Users/yxswy/Documents/yxswy57/quick-transfer`。
 - 从快传场景开始，以 Rust 为主要技术栈。
 - 长期提供网页、手机应用与桌面应用，各端不要求注册或登录。
 - 当前首先实现两个网页之间的传输。

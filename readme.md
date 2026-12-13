@@ -1,8 +1,8 @@
-# 快传项目
+# quick-transfer
 
 独立的免登录传输产品。长期覆盖网页、手机应用和桌面应用，当前阶段聚焦两个网页之间的传输。
 
-仓库位于 `/Users/yxswy/Documents/yxswy57`，正式产品名称待确认。
+项目目录与仓库根目录为 `/Users/yxswy/Documents/yxswy57/quick-transfer`。`yxswy57` 仅作为多个项目的总目录，不是项目名称或 Git 仓库；对外产品名称可后续确定。
 
 ## 已确定
 
