@@ -2,7 +2,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { SessionCipher } from './crypto';
 import { newDeviceName, validDeviceName } from './device-name';
 import { CHUNK_SIZE, decoder, encoder, formatBytes, hex, id, MAX_FILES, MAX_FILE_SIZE, MAX_HISTORY_FILES, safeName, validOfferFiles, type FileInfo, type Lease, type Role } from './protocol';
-import { cleanExpiredFiles, openSink, restoreStoredFile, type ReceiveSink } from './sink';
+import { cleanExpiredFiles, openSink, privateStorageAvailable, restoreStoredFile, type ReceiveSink } from './sink';
 import { forgetRoom, readRoom, writeRoom, type SavedRoom } from './session';
 import { readRoomRoute, syncRoomUrl } from './room-url';
 export { formatBytes };
@@ -58,6 +58,7 @@ const messages: Record<string, string> = {
   ALREADY_RECEIVED: '对方保留的是此前副本，请重新选择作为新文件发送。',
   FILE_READ_FAILED: '无法读取源文件，请重新选择后重试。', FILE_FAILED: '此文件未完成，请重试。',
   INTEGRITY_ERROR: '文件校验失败，请重新发送。', SAVE_UNAVAILABLE: '无法创建接收文件，请检查浏览器存储空间。',
+  MEMORY_LIMIT: '接收端当前使用内存接收，未清理文件与本次选择总量不能超过 300 MB。请减少选择，或保存并主动清理已接收文件后重试。',
   REQUEST_TIMEOUT: '网络请求超时，请检查网络后重试。',
 };
 function message(error: unknown): string {
@@ -633,7 +634,7 @@ export class TransferEngine {
     const row = this.view.files.find(file => file.id === logicalId);
     if (row && !this.completed(row) && row.status !== 'skipped') this.file(logicalId, { status: 'failed', error: explanation, errorCode: error instanceof Error ? error.message.slice(0, 80) : 'FILE_FAILED' });
     this.wake();
-    if (notify && this.socket?.readyState === WebSocket.OPEN) await this.control({ type: 'file-failed', id: wireId, error: error instanceof Error && ['INTEGRITY_ERROR', 'SAVE_UNAVAILABLE', 'FILE_READ_FAILED', 'NOT_SELECTED'].includes(error.message) ? error.message : 'FILE_FAILED' });
+    if (notify && this.socket?.readyState === WebSocket.OPEN) await this.control({ type: 'file-failed', id: wireId, error: error instanceof Error && ['INTEGRITY_ERROR', 'SAVE_UNAVAILABLE', 'MEMORY_LIMIT', 'FILE_READ_FAILED', 'NOT_SELECTED'].includes(error.message) ? error.message : 'FILE_FAILED' });
     this.finishBatch();
   }
   private finishBatch() {
@@ -770,7 +771,7 @@ export class TransferEngine {
         if (!row) { await this.failFile(wire, new Error('INVALID_REQUEST')); return; }
         const info = { id: wire, name: row.name, size: row.size };
         let sink: ReceiveSink;
-        try { sink = await openSink(info); }
+        try { sink = await openSink(info, Math.max(0, MAX_FILE_SIZE - this.retainedMemoryBytes())); }
         catch (error) { if (generation === this.generation && operation === this.operation) await this.failFile(wire, error); return; }
         if (generation !== this.generation || operation !== this.operation || this.discarding || this.view.phase !== 'transferring' || this.retired.has(wire)) { await sink.abort(); return; }
         this.active = { info, logicalId: logical, sink, hash: sha256.create(), bytes: 0, sinceAck: 0 };
@@ -890,13 +891,22 @@ export class TransferEngine {
       }
     }
   };
+  private retainedMemoryBytes() { return this.view.files.filter(file => file.downloadUrl && !file.recoverable).reduce((sum, file) => sum + file.size, 0); }
   accept = async (ids?: string[]) => {
     if (this.view.role !== 'receiver' || !this.view.incoming || !this.keyReady || !this.peerKeyReady) return;
     const chosen = new Set(ids ?? this.view.incomingIds);
     if ([...chosen].some(logical => !this.view.incomingIds.includes(logical))) { this.update({ error: '接收选择已变化，请重新选择。' }); return; }
     const selected = this.view.files.filter(file => chosen.has(file.id));
-    const memoryBytes = this.view.files.filter(file => file.downloadUrl && !file.recoverable).reduce((sum, file) => sum + file.size, 0) + selected.reduce((sum, file) => sum + file.size, 0);
-    if (typeof navigator.storage?.getDirectory !== 'function' && memoryBytes > MAX_FILE_SIZE) { this.update({ error: '此浏览器使用内存接收，未清理文件与本次选择总量不能超过 300 MB。请保存并主动清理已接收文件。' }); return; }
+    const memoryBytes = this.retainedMemoryBytes() + selected.reduce((sum, file) => sum + file.size, 0);
+    if (memoryBytes > MAX_FILE_SIZE) {
+      const generation = this.generation, operation = this.operation, batch = this.batch;
+      const current = () => generation === this.generation && operation === this.operation && batch === this.batch && this.view.incoming;
+      try {
+        const available = await privateStorageAvailable();
+        if (!current()) return;
+        if (!available) { this.update({ error: messages.MEMORY_LIMIT }); return; }
+      } catch (error) { if (current()) this.update({ error: message(error) }); return; }
+    }
     try {
       this.discarding = false;
       this.acceptedWireIds = new Set([...this.batchWire].filter(([, logical]) => chosen.has(logical)).map(([wire]) => wire));

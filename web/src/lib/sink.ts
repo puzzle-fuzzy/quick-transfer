@@ -9,6 +9,25 @@ export interface ReceiveSink {
   abort(): Promise<void>;
 }
 
+const unavailableStorageErrors = new Set(['UnknownError', 'SecurityError', 'NotAllowedError', 'NotSupportedError', 'InvalidStateError']);
+function privateStorageUnavailable(error: unknown): boolean {
+  return error !== null && typeof error === 'object' && 'name' in error && typeof error.name === 'string' && unavailableStorageErrors.has(error.name);
+}
+
+/** 只打开私有目录；方法存在不代表当前浏览器资料允许使用私有存储。 */
+export async function privateStorageAvailable(): Promise<boolean> {
+  if (typeof navigator === 'undefined' || typeof navigator.storage?.getDirectory !== 'function') return false;
+  try {
+    const root = await navigator.storage.getDirectory();
+    if (typeof root.getDirectoryHandle !== 'function') return false;
+    await root.getDirectoryHandle('quick-transfer', { create: true });
+    return true;
+  } catch (error) {
+    if (privateStorageUnavailable(error)) return false;
+    throw new Error('SAVE_UNAVAILABLE');
+  }
+}
+
 export async function restoreStoredFile(file: FileInfo, storageKey: string): Promise<StoredFile> {
   if (!validStorageKey(storageKey) || typeof navigator.storage?.getDirectory !== 'function') throw new Error('SAVE_UNAVAILABLE');
   const root = await navigator.storage.getDirectory();
@@ -33,20 +52,27 @@ export async function cleanExpiredFiles() {
   } catch { /* 存储不可用时由实际接收操作报告，不阻挡配对。 */ }
 }
 
-/** 优先使用浏览器私有文件系统逐块写入，避免多文件累计占用内存。 */
-export async function openSink(file: FileInfo): Promise<ReceiveSink> {
+async function openPrivateSink(file: FileInfo): Promise<ReceiveSink | null> {
+  if (typeof navigator === 'undefined' || typeof navigator.storage?.getDirectory !== 'function') return null;
   let length = 0;
-  if (typeof navigator.storage?.getDirectory === 'function') {
-    const estimate = await navigator.storage.estimate();
-    if (estimate.quota !== undefined && estimate.usage !== undefined && estimate.quota - estimate.usage < file.size + 1_048_576) throw new Error('SAVE_UNAVAILABLE');
+  let directory: FileSystemDirectoryHandle | undefined;
+  let key: string | undefined;
+  try {
+    if (typeof navigator.storage.estimate === 'function') {
+      const estimate = await navigator.storage.estimate();
+      if (estimate.quota !== undefined && estimate.usage !== undefined && estimate.quota - estimate.usage < file.size + 1_048_576) throw new Error('SAVE_UNAVAILABLE');
+    }
     const root = await navigator.storage.getDirectory();
-    const directory = await root.getDirectoryHandle('quick-transfer', { create: true });
-    const key = `${Date.now()}-${file.id}-${crypto.randomUUID()}`;
+    if (typeof root.getDirectoryHandle !== 'function') return null;
+    directory = await root.getDirectoryHandle('quick-transfer', { create: true });
+    if (typeof directory.getFileHandle !== 'function') return null;
+    key = `${Date.now()}-${file.id}-${crypto.randomUUID()}`;
     const handle = await directory.getFileHandle(key, { create: true });
-    let writer: FileSystemWritableFileStream;
-    try { writer = await handle.createWritable(); }
-    catch { await directory.removeEntry(key).catch(() => {}); throw new Error('SAVE_UNAVAILABLE'); }
-    const clean = async () => { await directory.removeEntry(key).catch(() => {}); };
+    if (typeof handle.createWritable !== 'function') throw new DOMException('Private file writing is unavailable', 'NotSupportedError');
+    const writer = await handle.createWritable();
+    const storageDirectory = directory;
+    const storageKey = key;
+    const clean = async () => { await storageDirectory.removeEntry(storageKey).catch(() => {}); };
     return {
       async write(bytes) {
         if (length + bytes.length > file.size || length + bytes.length > MAX_FILE_SIZE) throw new Error('FILE_TOO_LARGE');
@@ -58,16 +84,31 @@ export async function openSink(file: FileInfo): Promise<ReceiveSink> {
         await writer.close();
         const stored = await handle.getFile();
         const url = URL.createObjectURL(stored);
-        return { url, storageKey: key, dispose: async () => { URL.revokeObjectURL(url); await clean(); } };
+        return { url, storageKey, dispose: async () => { URL.revokeObjectURL(url); await clean(); } };
       },
       async abort() { await writer.abort().catch(() => {}); await clean(); },
     };
+  } catch (error) {
+    if (directory && key) {
+      try { await directory.removeEntry(key); }
+      catch (cleanupError) {
+        // A missing entry is already clean. Other cleanup failures cannot silently fall back.
+        if (!(cleanupError !== null && typeof cleanupError === 'object' && 'name' in cleanupError && cleanupError.name === 'NotFoundError')) throw new Error('SAVE_UNAVAILABLE');
+      }
+    }
+    if (privateStorageUnavailable(error)) return null;
+    throw new Error('SAVE_UNAVAILABLE');
   }
-  // 不支持私有文件系统时只保留当前文件，累计缓存另有上限，避免多文件无限增长。
+}
+
+function memorySink(file: FileInfo, remainingMemoryBytes: number): ReceiveSink {
+  const limit = Math.min(MAX_FILE_SIZE, remainingMemoryBytes);
+  if (!Number.isSafeInteger(file.size) || file.size < 0 || !Number.isSafeInteger(remainingMemoryBytes) || remainingMemoryBytes < 0 || file.size > limit) throw new Error('MEMORY_LIMIT');
+  let length = 0;
   let parts: Uint8Array<ArrayBuffer>[] = [];
   return {
     async write(bytes) {
-      if (length + bytes.length > file.size || length + bytes.length > MAX_FILE_SIZE) throw new Error('FILE_TOO_LARGE');
+      if (length + bytes.length > file.size || length + bytes.length > limit) throw new Error('MEMORY_LIMIT');
       parts.push(bytes);
       length += bytes.length;
     },
@@ -79,4 +120,9 @@ export async function openSink(file: FileInfo): Promise<ReceiveSink> {
     },
     async abort() { parts = []; },
   };
+}
+
+/** 优先逐块写入私有文件；仅在写入前确认 API 不可用时使用受剩余预算约束的内存。 */
+export async function openSink(file: FileInfo, remainingMemoryBytes = MAX_FILE_SIZE): Promise<ReceiveSink> {
+  return await openPrivateSink(file) ?? memorySink(file, remainingMemoryBytes);
 }

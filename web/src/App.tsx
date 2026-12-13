@@ -752,7 +752,7 @@ export default function App() {
                 </button>
               )}
               {view.role === 'receiver' && view.files.some((file) => file.downloadUrl) && (
-                <span className="save-note">请逐项保存文件，离开房间后本页接收的文件将被清除。</span>
+                <span className="save-note" data-testid="save-note">{hasVolatileFiles ? '请逐项保存文件。内存副本无法跨刷新保留；离开会清除本页接收文件。' : '请逐项保存文件，离开房间后本页接收的文件将被清除。'}</span>
               )}
             </div>}
           </section>
