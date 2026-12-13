@@ -43,6 +43,8 @@ interface TransferScope { operation: number; batch: string }
 class SupersededTransferOutput extends Error {
   constructor() { super('STOPPED'); }
 }
+const REQUEST_TIMEOUT = 10_000;
+const CONNECTION_TIMEOUT = 10_000;
 const initial = (): TransferView => ({ phase: 'idle', role: null, code: '', expiresAt: 0, localDeviceName: '', peerDeviceName: null, mode: null, files: [], incoming: false, incomingIds: [], error: null, notice: null });
 const messages: Record<string, string> = {
   INVALID_CODE: '请输入 8 位房间码。', ROOM_NOT_FOUND: '房间不存在或已结束，请核对房间码。',
@@ -54,6 +56,7 @@ const messages: Record<string, string> = {
   ALREADY_RECEIVED: '对方保留的是此前副本，请重新选择作为新文件发送。',
   FILE_READ_FAILED: '无法读取源文件，请重新选择后重试。', FILE_FAILED: '此文件未完成，请重试。',
   INTEGRITY_ERROR: '文件校验失败，请重新发送。', SAVE_UNAVAILABLE: '无法创建接收文件，请检查浏览器存储空间。',
+  REQUEST_TIMEOUT: '网络请求超时，请检查网络后重试。',
 };
 function message(error: unknown): string {
   const code = error instanceof Error ? error.message : String(error);
@@ -72,6 +75,9 @@ export class TransferEngine {
   private candidates: RTCIceCandidateInit[] = [];
   private timers: ReturnType<typeof setTimeout>[] = [];
   private heartbeat: ReturnType<typeof setInterval> | null = null;
+  private socketDeadline: ReturnType<typeof setTimeout> | null = null;
+  private requests = new Set<AbortController>();
+  private disposed = false;
   private operation = 0;
   private generation = 0;
   private input: Promise<void> = Promise.resolve();
@@ -215,9 +221,30 @@ export class TransferEngine {
     this.update({ files, ...(clearSourceNotice ? { notice: null } : {}) });
   };
 
+  private async requestJson(path: string, init: RequestInit = {}, timeout = REQUEST_TIMEOUT) {
+    const controller = new AbortController();
+    this.requests.add(controller);
+    const timer = setTimeout(() => controller.abort(new Error('REQUEST_TIMEOUT')), timeout);
+    let onAbort!: () => void;
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => reject(controller.signal.reason);
+      controller.signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      // 同一截止时间覆盖响应头和响应正文；取消后的迟到结果没有状态写入机会。
+      return await Promise.race([aborted, (async () => {
+        const response = await fetch(path, { ...init, cache: 'no-store', signal: controller.signal });
+        const value = await response.json();
+        return { response, value };
+      })()]);
+    } finally {
+      clearTimeout(timer);
+      controller.signal.removeEventListener('abort', onAbort);
+      this.requests.delete(controller);
+    }
+  }
   private async request(path: string, body: object) {
-    const response = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), cache: 'no-store' });
-    const value = await response.json();
+    const { response, value } = await this.requestJson(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     if (!response.ok) throw new Error(value.error ?? 'INVALID_REQUEST');
     return value as Lease;
   }
@@ -228,7 +255,7 @@ export class TransferEngine {
     await this.open('receiver', cleaned);
   };
   private async open(role: Role, code = '') {
-    if (['creating', 'joining', 'restoring', 'transferring'].includes(this.view.phase)) return;
+    if (this.disposed || ['creating', 'joining', 'restoring', 'transferring'].includes(this.view.phase)) return;
     if (this.view.code) this.selected.clear();
     this.lease = null;
     this.paired = false;
@@ -240,9 +267,10 @@ export class TransferEngine {
     const generation = this.generation;
     this.update({ ...initial(), localDeviceName: newDeviceName(), phase: role === 'sender' ? 'creating' : 'joining', role, files: role === 'sender' ? this.selectedRows() : [] });
     try {
-      const configResponse = await fetch('/api/config', { cache: 'no-store' });
+      const { response: configResponse, value: config } = await this.requestJson('/api/config');
       if (!configResponse.ok) throw new Error('SERVER_BUSY');
-      this.config = await configResponse.json();
+      if (generation !== this.generation) return;
+      this.config = config;
       const lease = await this.request(role === 'sender' ? '/api/rooms' : '/api/rooms/join', role === 'sender' ? {} : { code });
       if (generation !== this.generation) return;
       this.lease = lease;
@@ -268,6 +296,10 @@ export class TransferEngine {
     const socket = new WebSocket(url);
     socket.binaryType = 'arraybuffer';
     this.socket = socket;
+    const remaining = this.reconnectUntil ? this.reconnectUntil - Date.now() : CONNECTION_TIMEOUT;
+    this.socketDeadline = setTimeout(() => {
+      if (generation === this.generation && socket === this.socket) this.suspendConnection('连接或房间认证超时，正在恢复原房间。');
+    }, Math.max(0, Math.min(CONNECTION_TIMEOUT, remaining)));
     socket.onopen = () => { if (generation === this.generation) this.json({ type: 'authenticate', code: lease.code, role: lease.role, token: lease.token }); };
     socket.onmessage = event => {
       this.input = this.input.then(async () => { if (generation === this.generation) await this.receive(event.data); }).catch(error => { if (generation === this.generation) this.fail(error); });
@@ -282,7 +314,7 @@ export class TransferEngine {
   }
   retryConnection = async () => {
     await this.restoration;
-    if (!this.lease || this.dialing || this.view.phase === 'closed') return;
+    if (this.disposed || !this.lease || this.dialing || this.view.phase === 'closed') return;
     if (this.socket?.readyState === WebSocket.OPEN) {
       this.json({ type: 'ping' });
       this.update({ notice: '本页连接正常，正在等待对方重新连接。' });
@@ -295,9 +327,8 @@ export class TransferEngine {
     const generation = this.generation;
     this.update({ phase: 'restoring', error: null, incoming: false });
     try {
-      const response = await fetch('/api/config', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+      const { response, value: config } = await this.requestJson('/api/config', {}, Math.min(5000, this.reconnectUntil - Date.now()));
       if (!response.ok) throw new Error('SERVER_BUSY');
-      const config = await response.json();
       if (generation !== this.generation || !this.lease) return;
       this.config = config;
       await this.attachSocket(this.lease, generation);
@@ -345,6 +376,8 @@ export class TransferEngine {
     switch (value.type) {
       case 'ready': {
         const generation = this.generation;
+        if (this.socketDeadline) clearTimeout(this.socketDeadline);
+        this.socketDeadline = null;
         this.dialing = false; this.retryCount = 0; this.reconnectUntil = 0; this.authRetryUntil = 0;
         if (this.pendingRestore) {
           const saved = this.pendingRestore;
@@ -906,6 +939,10 @@ export class TransferEngine {
     this.generation++;
     this.operation++;
     this.dialing = false;
+    for (const controller of this.requests) controller.abort(new Error('STOPPED'));
+    this.requests.clear();
+    if (this.socketDeadline) clearTimeout(this.socketDeadline);
+    this.socketDeadline = null;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     if (this.heartbeat) clearInterval(this.heartbeat);
@@ -930,5 +967,5 @@ export class TransferEngine {
     this.selected.clear();
     this.update(initial());
   };
-  dispose = () => { this.disconnect(false); };
+  dispose = () => { this.disposed = true; this.disconnect(false); };
 }
