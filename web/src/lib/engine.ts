@@ -45,6 +45,8 @@ class SupersededTransferOutput extends Error {
 }
 const REQUEST_TIMEOUT = 10_000;
 const CONNECTION_TIMEOUT = 10_000;
+const HEARTBEAT_INTERVAL = 15_000;
+const PONG_TIMEOUT = 15_000;
 const initial = (): TransferView => ({ phase: 'idle', role: null, code: '', expiresAt: 0, localDeviceName: '', peerDeviceName: null, mode: null, files: [], incoming: false, incomingIds: [], error: null, notice: null });
 const messages: Record<string, string> = {
   INVALID_CODE: '请输入 8 位房间码。', ROOM_NOT_FOUND: '房间不存在或已结束，请核对房间码。',
@@ -76,8 +78,10 @@ export class TransferEngine {
   private timers: ReturnType<typeof setTimeout>[] = [];
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   private socketDeadline: ReturnType<typeof setTimeout> | null = null;
-  private requests = new Set<AbortController>();
+  private pongDeadline: ReturnType<typeof setTimeout> | null = null;
+  private probeNotice: { previous: string | null; text: string } | null = null;
   private disposed = false;
+  private requests = new Set<AbortController>();
   private operation = 0;
   private generation = 0;
   private input: Promise<void> = Promise.resolve();
@@ -116,6 +120,10 @@ export class TransferEngine {
   private pendingRestore: SavedRoom | null = null;
 
   constructor() {
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('offline', this.offline);
+      window.addEventListener('online', this.online);
+    }
     void cleanExpiredFiles();
     const saved = readRoom();
     if (!saved) {
@@ -302,6 +310,19 @@ export class TransferEngine {
     }, Math.max(0, Math.min(CONNECTION_TIMEOUT, remaining)));
     socket.onopen = () => { if (generation === this.generation) this.json({ type: 'authenticate', code: lease.code, role: lease.role, token: lease.token }); };
     socket.onmessage = event => {
+      if (generation !== this.generation || socket !== this.socket) return;
+      // pong 只确认当前信令连接，不等待可能被存储写入阻塞的文件输入链。
+      if (typeof event.data === 'string') {
+        try {
+          if (JSON.parse(event.data)?.type === 'pong') {
+            if (this.pongDeadline) clearTimeout(this.pongDeadline);
+            this.pongDeadline = null;
+            if (this.probeNotice && this.view.notice === this.probeNotice.text) this.update({ notice: this.probeNotice.previous });
+            this.probeNotice = null;
+            return;
+          }
+        } catch { /* 其他消息由协议输入链统一校验。 */ }
+      }
       this.input = this.input.then(async () => { if (generation === this.generation) await this.receive(event.data); }).catch(error => { if (generation === this.generation) this.fail(error); });
     };
     socket.onerror = () => { /* close 事件统一触发有上限的重连，不把临时离线当作结束房间。 */ };
@@ -309,15 +330,38 @@ export class TransferEngine {
       if (generation === this.generation && !['idle', 'closed'].includes(this.view.phase)) this.suspendConnection('连接暂时中断，正在恢复原房间。');
     };
     this.heartbeat = setInterval(() => {
-      if (socket.readyState === WebSocket.OPEN && this.socket === socket) this.json({ type: 'ping' });
-    }, 15_000);
+      if (!this.dialing && this.socket === socket) this.probeConnection();
+    }, HEARTBEAT_INTERVAL);
   }
+  private probeConnection(manual = false) {
+    const socket = this.socket;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    if (manual && !this.probeNotice) {
+      this.probeNotice = { previous: this.view.notice, text: '正在确认本页连接。' };
+      this.update({ notice: this.probeNotice.text });
+    }
+    if (this.pongDeadline) return;
+    const generation = this.generation;
+    this.pongDeadline = setTimeout(() => {
+      if (generation === this.generation && socket === this.socket) this.suspendConnection('连接响应超时，正在恢复原房间。');
+    }, PONG_TIMEOUT);
+    try { this.json({ type: 'ping' }); }
+    catch { this.suspendConnection('连接暂时中断，正在恢复原房间。'); }
+  }
+  private offline = () => {
+    if (this.disposed || !this.lease || this.view.phase === 'closed') return;
+    // 系统的离线提示可能是假阴性；以 HTTP、WebSocket 和 pong 的实际结果判断。
+    if (this.socket?.readyState === WebSocket.OPEN) this.probeConnection(true);
+    else void this.retryConnection();
+  };
+  private online = () => {
+    if (!this.disposed && this.lease && this.view.phase !== 'closed') void this.retryConnection();
+  };
   retryConnection = async () => {
     await this.restoration;
     if (this.disposed || !this.lease || this.dialing || this.view.phase === 'closed') return;
     if (this.socket?.readyState === WebSocket.OPEN) {
-      this.json({ type: 'ping' });
-      this.update({ notice: '本页连接正常，正在等待对方重新连接。' });
+      this.probeConnection(true);
       return;
     }
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
@@ -521,7 +565,7 @@ export class TransferEngine {
   }
   private refreshReady() {
     if (this.keyReady && this.peerKeyReady && ['direct', 'relay'].includes(this.view.mode ?? '') && this.view.phase !== 'transferring') {
-      const obsolete = ['连接已恢复。', '对方连接暂时中断，正在等待重新连接。', '本页连接正常，正在等待对方重新连接。'];
+      const obsolete = ['连接已恢复。', '对方连接暂时中断，正在等待重新连接。'];
       this.update({ phase: 'ready', notice: this.sourceNotice() ?? (obsolete.includes(this.view.notice ?? '') ? null : this.view.notice) });
     }
   }
@@ -943,6 +987,9 @@ export class TransferEngine {
     this.requests.clear();
     if (this.socketDeadline) clearTimeout(this.socketDeadline);
     this.socketDeadline = null;
+    if (this.pongDeadline) clearTimeout(this.pongDeadline);
+    this.pongDeadline = null;
+    this.probeNotice = null;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     if (this.heartbeat) clearInterval(this.heartbeat);
@@ -967,5 +1014,12 @@ export class TransferEngine {
     this.selected.clear();
     this.update(initial());
   };
-  dispose = () => { this.disposed = true; this.disconnect(false); };
+  dispose = () => {
+    this.disposed = true;
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('offline', this.offline);
+      window.removeEventListener('online', this.online);
+    }
+    this.disconnect(false);
+  };
 }
