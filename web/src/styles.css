@@ -167,8 +167,9 @@ progress::-moz-progress-bar { background: #484848; border-radius: 3px; }
   .room-header { gap: 8px; padding: 18px 16px 14px; }
   .room-devices { padding: 15px 16px; }
   .room-code { font-size: 21px; }
-  .room-code-line { flex-direction: column; align-items: flex-start; gap: 4px; }
-  .room-code-line > .button { margin-left: -8px; }
+  .room-code-line { display: grid; grid-template-columns: max-content max-content; align-items: center; gap: 4px; }
+  .room-code-line > .room-code { grid-column: 1 / -1; }
+  .room-code-line > .button { margin-left: 0; padding-left: 8px; padding-right: 8px; }
   .connection-status { padding-left: 16px; padding-right: 16px; }
   .transfer-body { padding: 18px 16px; }
   .transfer-actions { padding: 16px; }
