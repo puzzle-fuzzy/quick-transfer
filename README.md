@@ -71,21 +71,27 @@ QUICK_TRANSFER_BIND=127.0.0.1:8790 QUICK_TRANSFER_ORIGIN=http://127.0.0.1:8790 c
 ```sh
 bun run verify
 bun run test:e2e
+bun run test:compat
+bun run test:network
 ```
 
 前者包含 TypeScript 检查、网页测试与构建、Rust 格式、严格 Clippy 和 Rust 测试。后者启动本机隔离服务与浏览器，验证真实传输及下载摘要；默认在 macOS 使用独立 Chrome 资料，其他环境可设置 `QUICK_TRANSFER_E2E_BROWSER=bundled` 并安装 Playwright 浏览器。
 
-验收输出位于忽略的 `.artifacts/e2e/`，不会进入 Git。
+`test:compat` 使用已安装的 Playwright Chromium / Firefox / WebKit，在本机独立上下文交叉验证加密中转、部分接收、下载摘要与刷新；新环境先运行 `bun x playwright install chromium firefox webkit`。WebKit 普通持久资料的补充验证命令为 `QUICK_TRANSFER_COMPAT_FILTER=webkit QUICK_TRANSFER_COMPAT_WEBKIT_CONTEXT=persistent bun run test:compat`。`test:network` 在真实 Chromium 中注入 HTTP 无响应、WebSocket 回包黑洞与 RTC 中断，检查超时、原房间恢复和保留成功项后重试。
+
+以上本地验收脚本拒绝远程来源，分别使用隔离端口；输出位于忽略的 `.artifacts/e2e/`、`.artifacts/compatibility/`、`.artifacts/network-smoke/`，不会进入 Git。它们不代表 Windows 系统、真实 Safari、手机真机或跨网络验收。
 
 ## 当前边界
 
 - 房间恢复不等于文件断点续传：刷新会中断当前传输，源文件须重新选择，未完成文件须重发。已完成的 OPFS 接收副本可重建保存入口，内存回退副本不能跨刷新保留。
 - 不提供离线取件、多人房间、目录发送和短文本。
 - 手机布局与 Chromium 的移动尺寸检查不替代 iPhone / Android 真机验收，后台和锁屏持续传输未承诺。
-- 接收端优先使用浏览器私有文件存储；不可用时采用内存回退，该回退路径每批总量限制为 300 MB。不能把产品上限当成全部设备均可稳定接收的保证。
+- 接收端优先使用浏览器私有文件存储；不可用时采用内存回退，已保留内存副本与本次选择合计限制为 300 MB。不能把产品上限当成全部设备均可稳定接收的保证。
 - 房间身份与文件元数据仅保存在当前标签页的 sessionStorage，以便刷新恢复；不使用跨标签页的 localStorage，不持久化文件加密密钥。主动离开时清除自己的身份。服务重启或房间过期后不能恢复已失效的房间。
 - 用户主动离开或清理时释放本页接收文件。对方离开时本页已接收文件仍可保存。浏览器意外退出可能留下私有临时文件，超过一天的残留在下次打开时清理；服务器不持久保存文件内容。
 - 默认按 TCP 对端 IP 限流；生产反代可显式配置可信代理，且须覆盖转发头为单个真实来源 IP，不接受客户端转发链。公开部署还需核验 HTTPS、资源预算、隐私与反馈渠道。
 - 后续桌面端统一使用 Tauri 2，交付须包含真实生产一键升级；当前没有桌面工程或更新产物。本项目未接入共享认证，当前免登录快传保持不变。
 
 详细设计见 [架构与协议](docs/architecture.md)、[产品范围](docs/product-scope.md)、[开发约定](docs/development-guide.md)。
+
+下一阶段优先验证 Windows 与 Mac 之间的网页传输，按连接稳定性、接收保存、真实设备验收推进；具体优先级与未完成项见 [下一步计划](docs/next-steps.md)。
