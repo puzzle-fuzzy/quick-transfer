@@ -1,7 +1,9 @@
 /**
  * Small, explicitly authorized production acceptance. Never run by test:e2e.
  *
- * QUICK_TRANSFER_PRODUCTION_SMOKE=transfer.yxswy.com bun web/e2e/production-smoke.ts
+ * QUICK_TRANSFER_PRODUCTION_SMOKE=transfer.yxswy.com \
+ * QUICK_TRANSFER_EXPECTED_RELEASE_VERSION=0.1.1 \
+ * QUICK_TRANSFER_EXPECTED_RELEASE_COMMIT=<full application commit> bun web/e2e/production-smoke.ts
  * Optional QUICK_TRANSFER_E2E_BROWSER=bundled selects Playwright's Chromium.
  * The origin is deliberately fixed; there is no arbitrary remote URL override.
  * Only synthetic files and rooms created by this invocation are used.
@@ -11,6 +13,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { verifySupport, type SupportResult } from './support-checks';
 
 const origin = 'https://transfer.yxswy.com';
 if (process.env.QUICK_TRANSFER_PRODUCTION_SMOKE !== 'transfer.yxswy.com') {
@@ -18,6 +21,11 @@ if (process.env.QUICK_TRANSFER_PRODUCTION_SMOKE !== 'transfer.yxswy.com') {
 }
 if (process.env.QUICK_TRANSFER_E2E_URL && new URL(process.env.QUICK_TRANSFER_E2E_URL).href !== `${origin}/`) {
   throw new Error('生产冒烟仅允许精确 https://transfer.yxswy.com，不接受其他测试地址');
+}
+const expectedCommit = process.env.QUICK_TRANSFER_EXPECTED_RELEASE_COMMIT ?? '';
+const expectedVersion = process.env.QUICK_TRANSFER_EXPECTED_RELEASE_VERSION ?? '';
+if (!/^[a-f0-9]{40}$/.test(expectedCommit) || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(expectedVersion)) {
+  throw new Error('发布验收必须显式提供 QUICK_TRANSFER_EXPECTED_RELEASE_COMMIT（完整40位应用提交）和 QUICK_TRANSFER_EXPECTED_RELEASE_VERSION；不能用文档提交推断线上版本');
 }
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -35,6 +43,10 @@ const contexts: BrowserContext[] = [];
 const pages: Page[] = [];
 const roomCodes = new Set<string>();
 const wire: WireSummary[] = [];
+const releases: { stage: string; version: string; commit: string }[] = [];
+const queueChecks: string[] = [];
+const refreshChecks: string[] = [];
+const supportChecks: SupportResult[] = [];
 let browser: Browser | undefined;
 let completed = false;
 let normalConnectionMode = '';
@@ -67,7 +79,11 @@ const relaySamples: Sample[] = [
   { name: 'smoke-empty.bin', mimeType: 'application/octet-stream', buffer: Buffer.alloc(0) },
   { name: 'smoke-未选择后仅重发此项-手机长文件名校验.bin', mimeType: 'application/octet-stream', buffer: synthetic(1_572_864) },
 ];
-const allSamples = [normalSample, ...relaySamples];
+const removedSamples: Sample[] = [
+  { name: 'smoke-建房前应移除.bin', mimeType: 'application/octet-stream', buffer: synthetic(512) },
+  { name: 'smoke-房内应移除.bin', mimeType: 'application/octet-stream', buffer: synthetic(768) },
+];
+const allSamples = [normalSample, ...relaySamples, ...removedSamples];
 // Keep production traffic small even if somebody later adds fixtures here.
 if (allSamples.reduce((total, file) => total + file.buffer.length, 0) > 4 * 1024 * 1024) throw new Error('生产合成文件总量不得超过 4 MiB');
 
@@ -83,6 +99,17 @@ async function check(name: string, task: () => Promise<void>) {
   const seconds = Math.round((performance.now() - started) / 100) / 10;
   results.push({ name, seconds });
   console.log(`通过：${name}（${seconds}s）`);
+}
+
+async function assertRelease(context: BrowserContext, stage: string) {
+  const address = `${origin}/release.json`;
+  const response = await context.request.get(address, { headers: { 'Cache-Control': 'no-cache' }, maxRedirects: 0 });
+  expect(response.status()).toBe(200);
+  expect(response.url()).toBe(address);
+  const value = await response.json() as { version?: unknown; commit?: unknown };
+  expect(value.version).toBe(expectedVersion);
+  expect(value.commit).toBe(expectedCommit);
+  releases.push({ stage, version: expectedVersion, commit: expectedCommit });
 }
 
 async function newContext(forceRelay = false, mobile = false) {
@@ -192,7 +219,8 @@ async function pair(files: Sample[], forcedRelay: boolean, linkEntry: boolean) {
   const receiver = await newPage(receiverContext, `${prefix}-receiver`);
   await Promise.all([navigate(sender, `${prefix}-sender`), navigate(receiver, `${prefix}-receiver`)]);
   await layout(receiver, `${prefix}-home-390`);
-  await sender.getByTestId('file-input').setInputFiles(files);
+  await sender.getByTestId('file-input').setInputFiles(forcedRelay ? files : [...files, removedSamples[0]]);
+  if (!forcedRelay) await removeQueued(sender, removedSamples[0], 'before-room');
   await sender.getByTestId('create-room').click();
   await expect(sender.getByTestId('room-code-display')).toHaveText(/^\d{8}$/);
   const { code } = await rememberLease(sender);
@@ -221,6 +249,38 @@ async function fileId(page: Page, name: string) {
   const id = await row(page, name).getAttribute('data-testid');
   expect(id).toMatch(/^file-row-[a-f0-9]{32}$/);
   return id!.slice('file-row-'.length);
+}
+
+async function removeQueued(page: Page, sample: Sample, stage: string) {
+  const id = await fileId(page, sample.name);
+  const remove = page.getByTestId(`remove-file-${id}`);
+  await expect(remove).toBeEnabled();
+  await remove.click();
+  await expect(row(page, sample.name)).toHaveCount(0);
+  queueChecks.push(stage);
+}
+
+async function refreshSender(sender: Page, receiver: Page, code: string) {
+  const identity = await rememberLease(sender);
+  const deviceName = await sender.getByTestId('local-device-name').innerText();
+  const id = await fileId(sender, normalSample.name);
+  await reload(sender);
+  await expect(sender).toHaveURL(`${origin}/#/room/${code}`);
+  await expect(sender.getByTestId('local-device-name')).toHaveText(deviceName);
+  const restored = await rememberLease(sender);
+  expect(restored.code).toBe(identity.code);
+  expect(restored.role).toBe(identity.role);
+  expect(restored.token).toBe(identity.token);
+  await ready(sender, receiver, false);
+  await expect(sender.getByTestId(`file-row-${id}`)).toContainText('重新选择');
+  const choosing = sender.waitForEvent('filechooser');
+  await sender.getByTestId('reselect-files').click();
+  await (await choosing).setFiles([normalSample]);
+  await expect(sender.getByTestId(`file-row-${id}`)).toContainText('待发送');
+  await expect(row(sender, normalSample.name)).toHaveCount(1);
+  for (const sample of removedSamples) await expect(row(sender, sample.name)).toHaveCount(0);
+  await expect(sender.getByTestId('send-files')).toBeEnabled();
+  refreshChecks.push('sender-pending-source-reselected-same-identity');
 }
 
 async function save(page: Page, sample: Sample, phase: string) {
@@ -321,34 +381,6 @@ async function finishRoom(sender: Page, receiver: Page, code: string) {
   await expect.poll(() => storedNames(receiver)).toEqual([]);
 }
 
-async function checkPrivacyLink(page: Page) {
-  const address = page.url();
-  const privacyLink = page.getByRole('link', { name: '隐私说明', exact: true });
-  await expect(privacyLink).toHaveAttribute('href', '/privacy.html');
-  await expect(privacyLink).toHaveAttribute('target', '_blank');
-  await expect(privacyLink).toHaveAttribute('rel', /noopener/);
-  const opening = page.context().waitForEvent('page');
-  await privacyLink.click();
-  const privacy = await opening;
-  privacy.on('console', message => { if (message.type() === 'error') errors.push({ kind: 'console-error', page: 'privacy', message: redact(message.text()) }); });
-  privacy.on('pageerror', error => errors.push({ kind: 'pageerror', page: 'privacy', message: redact(error.message) }));
-  try {
-    await privacy.waitForLoadState('networkidle');
-    await expect(privacy).toHaveURL(`${origin}/privacy.html`);
-    await expect(privacy.getByRole('heading', { name: '隐私说明', exact: true })).toBeVisible();
-    expect(await privacy.evaluate(() => window.opener === null)).toBe(true);
-    for (const width of [390, 320]) {
-      await privacy.setViewportSize({ width, height: 844 });
-      await layout(privacy, `privacy-${width}`);
-      const bodyStyle = await privacy.locator('main p:not(.date)').first().evaluate(element => ({
-        font: Number.parseFloat(getComputedStyle(element).fontSize), line: Number.parseFloat(getComputedStyle(element).lineHeight),
-      }));
-      expect(bodyStyle.font).toBeGreaterThanOrEqual(14);
-      expect(bodyStyle.line).toBeGreaterThanOrEqual(bodyStyle.font * 1.5);
-    }
-    await expect(page).toHaveURL(address);
-  } finally { await privacy.close(); }
-}
 
 try {
   const systemChrome = process.platform === 'darwin' && existsSync('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
@@ -356,17 +388,27 @@ try {
     headless: true,
     ...(process.env.QUICK_TRANSFER_E2E_BROWSER === 'chrome' || (systemChrome && process.env.QUICK_TRANSFER_E2E_BROWSER !== 'bundled') ? { channel: 'chrome' } : {}),
   });
+  const releaseContext = await newContext();
+  await check('建房前精确核对目标应用版本与源码提交', () => assertRelease(releaseContext, 'before-rooms'));
 
-  await check('HTTPS、8 位房间码输入加入、自动加密连接及真实小文件下载', async () => {
+  await check('待发逐项移除、发送端刷新保房、自动加密连接及真实小文件下载', async () => {
     const { sender, receiver, code } = await pair([normalSample], false, false);
+    await sender.getByTestId('file-input').setInputFiles([removedSamples[1]]);
+    await removeQueued(sender, removedSamples[1], 'inside-room');
+    await refreshSender(sender, receiver, code);
     normalConnectionMode = await sender.getByTestId('connection-mode').innerText();
     await sender.getByTestId('send-files').click();
     await expect(receiver.getByTestId('accept-transfer')).toBeVisible();
+    await expect(receiver.locator('input[data-testid^="file-select-"]')).toHaveCount(1);
+    for (const sample of removedSamples) await expect(row(receiver, sample.name)).toHaveCount(0);
     await expect(receiver.locator('a[download]')).toHaveCount(0);
     await receiver.getByTestId('accept-transfer').click();
     await save(receiver, normalSample, 'normal-connection');
     await layout(receiver, 'normal-completed-390');
-    await checkPrivacyLink(receiver);
+    supportChecks.push(await verifySupport(receiver, { artifacts, prefix: 'production-support', version: expectedVersion, commit: expectedCommit,
+      forbidden: [...allSamples.map(file => file.name), marker.toString()],
+      onBrowserError: message => errors.push({ kind: 'browser-error', page: 'support', message: redact(message) }),
+    }));
     await finishRoom(sender, receiver, code);
   });
 
@@ -416,6 +458,7 @@ try {
     await ready(sender, receiver, true);
     await expect(receiver.locator('a[download]')).toHaveCount(3);
     await save(receiver, omitted, 'opfs-restored-after-refresh');
+    refreshChecks.push('receiver-opfs-restored-same-room');
     await expect(receiver.getByText('已请求保存', { exact: true }).first()).toBeVisible();
     await layout(receiver, 'relay-opfs-restored-390');
 
@@ -427,6 +470,7 @@ try {
     await expect(receiver.getByTestId('room-code-display')).toHaveText(code);
     await expect(receiver.getByText('房间已结束', { exact: true })).toHaveCount(0);
     await save(receiver, selected[0], 'after-peer-left-and-refresh');
+    refreshChecks.push('receiver-after-peer-left-same-room');
     await leave(receiver);
     await assertDeleted(receiver, code);
     await expect.poll(() => storedNames(receiver)).toEqual([]);
@@ -444,6 +488,7 @@ try {
     }
     expect(wire.find(value => value.page === 'relay-sender')!.fileBytesSent).toBeGreaterThan(1024 * 1024);
   });
+  await check('验收结束后仍为同一目标发布', () => assertRelease(releaseContext, 'after-rooms'));
   completed = true;
 } catch (error) {
   writeFileSync(join(artifacts, 'failure.txt'), redact(error));
@@ -460,7 +505,7 @@ try {
   }
   await browser?.close();
   writeFileSync(join(artifacts, 'results.json'), JSON.stringify({
-    origin, completed, normalConnectionMode, results, tls, digests, wire, errors,
+    origin, completed, expectedVersion, expectedCommit, releases, queueChecks, refreshChecks, supportChecks, normalConnectionMode, results, tls, digests, wire, errors,
     syntheticSourceBytes: allSamples.reduce((total, file) => total + file.buffer.length, 0),
     roomsCreated: roomCodes.size, cleanupFailures,
     limitations: [
