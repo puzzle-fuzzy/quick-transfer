@@ -6,10 +6,10 @@
 
 | 项目 | 已验证状态 |
 | --- | --- |
-| 版本 | `0.1.0`，应用源码提交 `cf74574ac855421b4d9bf916bb17438c4e73f8dc` |
-| 发布目录 | `/opt/quick-transfer/releases/20261213T164235Z-cf74574ac855`；目录时间标识为 UTC，对应北京时间 2026-12-14 00:42:35 |
+| 版本 | `0.1.1`，应用源码提交 `53780fceae5d8b9dd85f5aaf20cfc09326521e83` |
+| 发布目录 | `/opt/quick-transfer/releases/20261213T180547Z-53780fceae5d`；目录时间标识为 UTC，对应北京时间 2026-12-14 02:05:47 |
 | 平台与构建 | Linux x86_64，Rust 1.100.0，锁定依赖离线构建；Linux release 模式的 30 项测试通过 |
-| 二进制 SHA-256 | `37e9bd0a2f9a238cc1d15e43d01b25076e0aa627cf11b9c89afae3aef7969b79` |
+| 二进制 SHA-256 | `6fe38e74ed1243a7a39c2a034cec74b0e0a3dc2369b6dd01f41cf97d3bffa188` |
 | DNS | 用户配置的 A 记录已核验为 `101.35.246.159` |
 | HTTPS | 证书与主机名匹配，公网浏览器实测 TLS 1.3，HTTP 自动跳转 HTTPS |
 | 证书续期 | `quick-transfer-renew.timer` 已启用，续期及部署 hook 演练成功；当前证书到期为北京时间 2027-03-13 23:26:22 |
@@ -41,16 +41,29 @@ Rust 监听回环地址，由 Nginx 终止 TLS。网页、API、WebSocket 同源
 1. 运行本地验证与网页构建；在 Linux 上用相同 Rust 工具链、`Cargo.lock` 构建 release 二进制并验证。大文件与用户数据不进入归档。
 2. 将二进制、`web/dist` 与产物摘要放进新的独立发布目录，校验摘要和权限，先以运行用户确认新目录里的二进制可执行、网页文件可读。
 3. 通过临时符号链接加原子重命名切换 `/opt/quick-transfer/current`，保留上一发布目录；可用 `runuser -u quick-transfer -- test -r /opt/quick-transfer/current/web/dist/index.html` 再次检查权限。核对 systemd 单元和环境后重启本站服务，验证本机健康、版本与公网入口。服务重启会使内存房间失效，更新时须考虑进行中的传输。
-4. 需要回退时，将 `current` 原子切回已保留的上一发布并重启本站服务；本次是首发，没有旧应用版本。本站变更记录保存在 `/var/backups/quick-transfer/`，未覆盖其他项目配置。
+4. 需要回退时，将 `current` 原子切回已保留的上一发布并重启本站服务。当前保留 `0.1.0` 目录 `/opt/quick-transfer/releases/20261213T164235Z-cf74574ac855`；回退后同时核对进程 cwd / exe、健康、公开版本与二进制摘要。本站变更记录保存在 `/var/backups/quick-transfer/`，不覆盖其他项目配置。
 
 本站常规 Nginx 访问日志关闭，必要错误日志为 `/var/log/nginx/quick-transfer-error.log`，进程日志由 journald 保存；应用不记录文件正文、房间码、完整凭据或密钥。首次部署前后，原有 12 份 Nginx 配置摘要一致。
 
 ## 验收与后续范围
 
-2026-12-14 后续网页稳定性改进已在本地实现并提交，包含逐项移除待发文件、请求超时、心跳恢复、中断结果与存储回退。本轮未上传产物、切换发布目录或重启生产服务；线上仍为本文记录的 `0.1.0` / `cf74574ac855421b4d9bf916bb17438c4e73f8dc`。本地验证记录不作为新版本上线依据。
+2026-12-14 已将网页稳定性改进、使用帮助与本地排障入口部署为 `0.1.1`。网页及 Rust workspace / 锁文件的项目版本均为 `0.1.1`，Linux 二进制重新离线构建，30 项 release 测试通过。构建资源限制为 768 MiB / 一逻辑核，实际内存峰值约 386 MiB，未替换其他项目依赖。
 
-本地完整 11 组浏览器回归与生产小流量验收记录见 `verification.md`。生产验收脚本默认拒跑，须在已获授权时显式设置 `QUICK_TRANSFER_PRODUCTION_SMOKE=transfer.yxswy.com` 后运行 `bun web/e2e/production-smoke.ts`；它只操作自身创建的房间和合成文件。
+源码归档 76 个文件逐字节匹配固定提交，网页 7 个文件的摘要与清单一致；新目录通过低权限运行用户读取检查。发布前两次间隔检查均无 8791 活跃连接，再原子切换并只重启本站；零连接不证明没有宽限身份，重启仍会使旧进程内房间失效。切换后实际进程 cwd / exe、版本、健康与摘要核对成功，Nginx / systemd / 环境文件摘要保持不变，旧发布保留用于回退。该轮备份为 `/var/backups/quick-transfer/20261213T180547Z-53780fceae5d/`。
 
-当前两端生产浏览器来自同一测试 Mac。实际观察到的直连不等于不同设备、不同公网网络的 NAT 穿透已经验收；强制 WSS 的文件确实经过线上服务器。手机真机和 300 MB 公网传输尚未验证，对外反馈渠道也尚未确定。
+本地完整 11 组浏览器回归与生产小流量验收记录见 `verification.md`。生产验收脚本默认拒跑，只操作自身创建的房间和合成文件；须在已获授权时同时提供目标版本与完整应用提交，防止验收到旧版或文档提交：
+
+```sh
+QUICK_TRANSFER_PRODUCTION_SMOKE=transfer.yxswy.com \
+QUICK_TRANSFER_EXPECTED_RELEASE_VERSION=0.1.1 \
+QUICK_TRANSFER_EXPECTED_RELEASE_COMMIT=53780fceae5d8b9dd85f5aaf20cfc09326521e83 \
+bun web/e2e/production-smoke.ts
+```
+
+当前两端生产浏览器来自同一测试 Mac。实际观察到的直连不等于不同设备、不同公网网络的 NAT 穿透已经验收；强制 WSS 的文件确实经过线上服务器。手机真机和 300 MB 公网传输尚未验证。使用帮助与可预览的本地排障信息已提供，公开客服 / 问题提交目的地尚未指定，不伪造提交成功或自动上传。
+
+## GitHub 同步状态
+
+目标归属为 `yxswy57/quick-transfer`，新仓库使用私有；当前本机 CLI 登录 `puzzle-fuzzy`，连接器和 CLI 均无法访问目标仓库，尚不能据此判断目标不存在。已请求用户补充 `yxswy57` 登录，未在其他账号创建仓库，未配置虚假已推送状态。当前 `main` 无 Actions 工作流，没有需要迁移的现有 workflow；后续工作流仅允许在 `prod` 且由 push 到 `prod` 触发，具体协作规则见 `development-guide.md`。
 
 当前快传继续免登录，未接入共享认证；以后出现账户需求时，以独立 `auth-service` 接入约定和实际验证为准，各项目保留自身数据权限，不向所有子域共享 Cookie、令牌或房间密钥。后续桌面端统一使用 Tauri 2，并须完成真实生产包的一键升级及按支持平台验证；当前没有桌面工程或更新产物。

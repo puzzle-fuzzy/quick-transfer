@@ -15,7 +15,7 @@
 
 项目路径为 `/Users/yxswy/Documents/yxswy57/quick-transfer`，`yxswy57` 是项目总目录。只有项目名称要求小写短横线，内部按技术栈规范命名。
 
-正式网页已部署到 [transfer.yxswy.com](https://transfer.yxswy.com)，当前版本 `0.1.0`。已验证 HTTPS、加密中转、部分接收及刷新后的文件下载。生产配置见 [deploy/production.env.example](deploy/production.env.example)，发布版本、服务管理和验收边界见 [域名与部署](docs/deployment.md)。
+正式网页已部署到 [transfer.yxswy.com](https://transfer.yxswy.com)，当前版本 `0.1.1`。提供待发项移除、网络超时与连接恢复、受限存储回退、使用帮助及主动复制的排障信息。生产配置见 [deploy/production.env.example](deploy/production.env.example)，发布版本、服务管理和验收边界见 [域名与部署](docs/deployment.md)。
 
 ## 本地开发
 
@@ -78,6 +78,8 @@ bun run test:network
 前者包含 TypeScript 检查、网页测试与构建、Rust 格式、严格 Clippy 和 Rust 测试。后者启动本机隔离服务与浏览器，验证真实传输及下载摘要；默认在 macOS 使用独立 Chrome 资料，其他环境可设置 `QUICK_TRANSFER_E2E_BROWSER=bundled` 并安装 Playwright 浏览器。
 
 `test:compat` 使用已安装的 Playwright Chromium / Firefox / WebKit，在本机独立上下文交叉验证加密中转、部分接收、下载摘要与刷新；新环境先运行 `bun x playwright install chromium firefox webkit`。WebKit 普通持久资料的补充验证命令为 `QUICK_TRANSFER_COMPAT_FILTER=webkit QUICK_TRANSFER_COMPAT_WEBKIT_CONTEXT=persistent bun run test:compat`。`test:network` 在真实 Chromium 中注入 HTTP 无响应、WebSocket 回包黑洞与 RTC 中断，检查超时、原房间恢复和保留成功项后重试。
+
+`bun web/e2e/support-smoke.ts` 验证帮助 / 隐私页、排障白名单、显式复制、拒绝及迟到结果、焦点返回和窄屏；只访问本机服务。排障信息不会自动上传，不包含房间号、凭据、文件名、大小或内容。
 
 以上本地验收脚本拒绝远程来源，分别使用隔离端口；输出位于忽略的 `.artifacts/e2e/`、`.artifacts/compatibility/`、`.artifacts/network-smoke/`，不会进入 Git。它们不代表 Windows 系统、真实 Safari、手机真机或跨网络验收。
 
