@@ -1,0 +1,275 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use quick_transfer_core::{FRAME_HEADER_SIZE, GCM_TAG_SIZE, MAX_FILE_SIZE};
+use quick_transfer_server::{AppState, Config, router};
+use reqwest::{Client, StatusCode};
+use serde_json::{Value, json};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+
+const ORIGIN: &str = "http://client.test";
+type Socket = WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+struct TestServer {
+    address: SocketAddr,
+    state: Arc<AppState>,
+    task: JoinHandle<()>,
+    client: Client,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.state.shutdown();
+        self.task.abort();
+    }
+}
+
+impl TestServer {
+    async fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = AppState::new(Config {
+            bind: address,
+            public_origin: ORIGIN.to_owned(),
+            web_dir: PathBuf::from("not-existing-test-web"),
+            stun_urls: Vec::new(),
+        });
+        let app = router(state.clone());
+        let task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        Self {
+            address,
+            state,
+            task,
+            client: Client::new(),
+        }
+    }
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.address)
+    }
+    async fn post(&self, path: &str, value: Value) -> reqwest::Response {
+        self.client
+            .post(self.url(path))
+            .header("origin", ORIGIN)
+            .json(&value)
+            .send()
+            .await
+            .unwrap()
+    }
+    async fn create(&self) -> Value {
+        self.post("/api/rooms", json!({}))
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+    async fn join(&self, code: &str) -> Value {
+        self.post("/api/rooms/join", json!({"code":code}))
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+    async fn socket(&self, lease: &Value) -> Socket {
+        let mut request = format!("ws://{}/api/socket", self.address)
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("origin", ORIGIN.parse().unwrap());
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        socket.send(Message::Text(json!({"type":"authenticate", "code":lease["code"], "role":lease["role"], "token":lease["token"]}).to_string().into())).await.unwrap();
+        assert_eq!(event(&mut socket).await["type"], "ready");
+        socket
+    }
+    async fn pair(&self) -> (Socket, Socket, String) {
+        let owner = self.create().await;
+        let guest = self.join(owner["code"].as_str().unwrap()).await;
+        let mut sender = self.socket(&owner).await;
+        let mut receiver = self.socket(&guest).await;
+        assert_eq!(event(&mut sender).await["type"], "peer-connected");
+        assert_eq!(event(&mut receiver).await["type"], "peer-connected");
+        (sender, receiver, owner["code"].as_str().unwrap().to_owned())
+    }
+}
+
+async fn event(socket: &mut Socket) -> Value {
+    let message = tokio::time::timeout(Duration::from_secs(3), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Message::Text(text) = message else {
+        panic!("expected text event");
+    };
+    serde_json::from_str(&text).unwrap()
+}
+
+async fn send(socket: &mut Socket, value: Value) {
+    socket
+        .send(Message::Text(value.to_string().into()))
+        .await
+        .unwrap();
+}
+
+fn binary(kind: u8, counter: u32, size: usize) -> Vec<u8> {
+    let mut bytes = vec![0; FRAME_HEADER_SIZE + GCM_TAG_SIZE + size];
+    bytes[0] = 1;
+    bytes[1] = kind;
+    bytes[2..6].copy_from_slice(&counter.to_be_bytes());
+    if kind == 1 {
+        bytes[21] = 1;
+    }
+    bytes
+}
+
+#[tokio::test]
+async fn http_rejects_cross_origin_requests_and_invalid_codes() {
+    let server = TestServer::new().await;
+    let health = server
+        .client
+        .get(server.url("/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+    assert_eq!(health.headers()["x-content-type-options"], "nosniff");
+    let config: Value = server
+        .client
+        .get(server.url("/api/config"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(config["maxFileSize"], MAX_FILE_SIZE);
+    assert_eq!(config["maxFiles"], 32);
+    let response = server
+        .client
+        .post(server.url("/api/rooms"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = server
+        .client
+        .post(server.url("/api/rooms"))
+        .header("origin", "http://untrusted.test")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = server.post("/api/rooms/join", json!({"code":"bad"})).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"],
+        "INVALID_CODE"
+    );
+    let lease = server.create().await;
+    assert_eq!(lease["role"], "sender");
+    server.join(lease["code"].as_str().unwrap()).await;
+    assert_eq!(
+        server
+            .post("/api/rooms/join", json!({"code":lease["code"]}))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        server
+            .client
+            .get(server.url("/api/unknown"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn socket_relays_control_manifest_and_bounded_file_data() {
+    let server = TestServer::new().await;
+    let (mut sender, mut receiver, code) = server.pair().await;
+    send(
+        &mut sender,
+        json!({"type":"signal","data":{"type":"test","value":7}}),
+    )
+    .await;
+    assert_eq!(event(&mut receiver).await["data"]["value"], 7);
+    // 应用层加密控制先于文件声明，服务器只能看到帧头和密文长度。
+    let control = binary(0, 1, 4);
+    sender
+        .send(Message::Binary(control.clone().into()))
+        .await
+        .unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(3), receiver.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.into_data().as_ref(), control.as_slice());
+    send(
+        &mut sender,
+        json!({"type":"manifest","files":[{"id":"00000000000000000000000000000001","size":3}]}),
+    )
+    .await;
+    assert_eq!(event(&mut receiver).await["type"], "manifest");
+    send(&mut receiver, json!({"type":"manifest-ready"})).await;
+    assert_eq!(event(&mut sender).await["type"], "manifest-ready");
+    let packet = binary(1, 2, 3);
+    sender
+        .send(Message::Binary(packet.clone().into()))
+        .await
+        .unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(3), receiver.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.into_data().as_ref(), packet.as_slice());
+    sender
+        .send(Message::Binary(binary(1, 3, 1).into()))
+        .await
+        .unwrap();
+    assert_eq!(event(&mut sender).await["error"], "TRANSFER_LIMIT");
+    assert_eq!(event(&mut receiver).await["type"], "peer-left");
+    assert_eq!(
+        server
+            .post("/api/rooms/join", json!({"code":code}))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn oversize_manifest_is_rejected_and_leave_notifies_peer() {
+    let server = TestServer::new().await;
+    let (mut sender, mut receiver, _) = server.pair().await;
+    send(&mut sender, json!({"type":"manifest","files":[{"id":"00000000000000000000000000000001","size":MAX_FILE_SIZE+1}]})).await;
+    assert_eq!(event(&mut sender).await["error"], "FILE_TOO_LARGE");
+    assert_eq!(event(&mut receiver).await["type"], "peer-left");
+    let (mut sender, mut receiver, _) = server.pair().await;
+    send(&mut sender, json!({"type":"leave"})).await;
+    assert_eq!(event(&mut receiver).await["type"], "peer-left");
+}
