@@ -15,3 +15,6 @@
 ## 当前阶段
 
 已初始化 Git，正在确定首版需求与技术边界。当前尚未创建应用源码，没有可运行的传输服务。
+
+- [首版需求与待确认事项](docs/product-scope.md)
+- [开发约定](docs/development-guide.md)
