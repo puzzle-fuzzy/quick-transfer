@@ -2872,10 +2872,11 @@ dependencies = [
 
 [[package]]
 name = "quick-transfer-desktop"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "getrandom 0.4.4",
  "hostname",
+ "libc",
  "quick-transfer-lan",
  "reqwest",
  "serde",

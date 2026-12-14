@@ -44,3 +44,9 @@ CI编译与安装包生成不能代替Windows Explorer单选/多选、真实系�
 ## 系统签名
 
 Minisign用于防篡改更新，不表示系统信任发布者。当前无Developer ID/公证或Windows Authenticode；Mac包仅ad hoc签名。系统可能阻止打开测试包；不把绕过系统保护作为应用内正常流程。正式公开分发仍需补齐签名、公证及真实双设备验收。
+
+## Mac本地网络授权
+
+应用声明`NSLocalNetworkUsageDescription`。0.2.3在主窗首次获得前台焦点时按[Apple TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)尝试触发系统正常授权提示：只对系统广播接口的link-local IPv6随机地址建立UDP peer，不发送文件或其他数据、不更改系统权限。没有保证弹窗或授权成功，用户拒绝时继续显示设备发现恢复提示。该FFI位于桌面边界，LAN协议crate仍禁止unsafe。
+
+UDP发送/接收错误分开记录及恢复，读取持续失败会退避并可取消。本地`app_data_dir/lan-discovery.json`只保留最新版本、平台与受限I/O错误分类/系统码，不含房间、设备名/IP、文件或密钥，不自动上传；空列表仅表示未观察到I/O失败，不能证明发现通畅。

@@ -2,7 +2,7 @@ use std::{io, path::Path, time::Duration};
 
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
-use quick_transfer_lan::{Identity, LanConfig, LanNode, MAX_FILE_SIZE};
+use quick_transfer_lan::{FileStatus, Identity, LanConfig, LanEvent, LanNode, MAX_FILE_SIZE};
 use reqwest::{Client, Response, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -133,15 +133,13 @@ impl Fixture {
         file_id: &str,
         bytes: &[u8],
     ) -> (oneshot::Sender<()>, JoinHandle<reqwest::Result<Response>>) {
+        let mut events = self.node.subscribe();
+        let transfer_id = grant["id"].as_str().unwrap();
         let token = grant["files"][file_id].as_str().unwrap().to_owned();
-        let url = format!(
-            "{}/upload/{}/{}",
-            self.base,
-            grant["id"].as_str().unwrap(),
-            file_id
-        );
+        let url = format!("{}/upload/{}/{}", self.base, transfer_id, file_id);
         let (release, wait) = oneshot::channel();
         let split = bytes.len() / 2;
+        assert!(split > 0 && split < bytes.len());
         let first = Bytes::copy_from_slice(&bytes[..split]);
         let last = Bytes::copy_from_slice(&bytes[split..]);
         let body = stream::once(async move { Ok::<_, io::Error>(first) }).chain(stream::once(
@@ -161,28 +159,37 @@ impl Fixture {
                 .send()
                 .await
         });
+        // Observe consumed bytes, not the directory metadata of a still-open file.
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                let mut entries = tokio::fs::read_dir(self.directory.path()).await.unwrap();
-                let mut written = false;
-                while let Some(entry) = entries.next_entry().await.unwrap() {
-                    if entry
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with(".quick-transfer-")
-                        && entry.metadata().await.unwrap().len() > 0
-                    {
-                        written = true;
-                    }
-                }
-                if written {
+                if matches!(
+                    events.recv().await.expect("receiver event stream closed"),
+                    LanEvent::FileProgress {
+                        transfer_id: observed_transfer,
+                        file_id: observed_file,
+                        status: FileStatus::Receiving,
+                        bytes: received,
+                        total,
+                        ..
+                    } if observed_transfer == transfer_id
+                        && observed_file == file_id
+                        && received > 0
+                        && received == split as u64
+                        && total == size as u64
+                ) {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .unwrap();
+        .expect("receiver did not consume the gated upload's first chunk");
+        assert!(
+            names(self.directory.path())
+                .await
+                .iter()
+                .any(|name| name.starts_with(".quick-transfer-")),
+            "receiving progress must have a temporary file before cancellation"
+        );
         (release, request)
     }
 }
