@@ -7,7 +7,8 @@ if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or $PSVersionTa
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'yxswy57/quick-transfer' -or $env:GITHUB_RUN_ID -notmatch '^\d+$') { throw 'Only an ephemeral GitHub-hosted runner for this repository is allowed.' }
 $repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $config = Get-Content -LiteralPath (Join-Path $repositoryRoot 'desktop\src-tauri\tauri.conf.json') -Raw | ConvertFrom-Json
-if ($config.version -ne '0.2.3' -or $config.identifier -ne 'com.yxswy.quick-transfer' -or $config.mainBinaryName -ne 'quick-transfer-desktop' -or $config.bundle.windows.nsis.installMode -ne 'currentUser') { throw 'This regression is pinned to the actual 0.2.2 to published 0.2.3 upgrade.' }
+$candidateVersion = [string]$config.version
+if (-not $candidateVersion -or $config.identifier -ne 'com.yxswy.quick-transfer' -or $config.mainBinaryName -ne 'quick-transfer-desktop' -or $config.bundle.windows.nsis.installMode -ne 'currentUser') { throw 'Unexpected current candidate; the regression target remains the actual 0.2.2 to published 0.2.3 upgrade.' }
 $oldCommit = 'b0d9baf2d31fe23449036aeaee1b543510879897'
 $publishedSha = '9659ea08a5e6496ff3f357e1caff291ec35b83f190e427ab2e6c58477b42eb2b'
 $endpoint = 'https://transfer.yxswy.com/desktop/latest.json'
@@ -43,7 +44,7 @@ $uiProcess = $null
 $oldProcess = $null
 $preservedFiles = @()
 $errors = [Collections.Generic.List[string]]::new()
-$report = [ordered]@{ schemaVersion = 1; run = $env:GITHUB_RUN_ID; status = 'running'; oldVersion = '0.2.2'; oldSourceCommit = $oldCommit; version = '0.2.3'; endpoint = $endpoint; publishedInstallerSha256 = $publishedSha; oldInstaller = $null; publishedInstaller = $null; ui = $null; upgrade = $null; cleanup = $null; realOldToNewUpgrade = $false; explorerInteractiveSelectionVerified = $false; realTwoDeviceTransferVerified = $false; currentCandidateRepublished = $false }
+$report = [ordered]@{ schemaVersion = 1; run = $env:GITHUB_RUN_ID; status = 'running'; candidateVersion = $candidateVersion; oldVersion = '0.2.2'; oldSourceCommit = $oldCommit; version = '0.2.3'; targetVersion = '0.2.3'; endpoint = $endpoint; publishedInstallerSha256 = $publishedSha; oldInstaller = $null; publishedInstaller = $null; ui = $null; upgrade = $null; cleanup = $null; realOldToNewUpgrade = $false; explorerInteractiveSelectionVerified = $false; realTwoDeviceTransferVerified = $false; currentCandidateRepublished = $false }
 
 function Registry-Value([string]$Path, [string]$Name) {
   $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::CurrentUser, [Microsoft.Win32.RegistryView]::Registry64)
@@ -127,6 +128,19 @@ function Start-OwnNsis([string]$File, [string]$Arguments) {
   return [Diagnostics.Process]::Start($info)
 }
 function Hash([string]$Path) { return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
+function Git-Utf8([string[]]$GitArguments) {
+  $info = [Diagnostics.ProcessStartInfo]::new()
+  $info.FileName = 'git'; $info.UseShellExecute = $false
+  $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
+  $info.StandardOutputEncoding = [Text.Encoding]::UTF8; $info.StandardErrorEncoding = [Text.Encoding]::UTF8
+  foreach ($argument in @('--no-pager','-C',$repositoryRoot) + $GitArguments) { $info.ArgumentList.Add($argument) }
+  [void]$info.Environment.Remove('TAURI_SIGNING_PRIVATE_KEY'); [void]$info.Environment.Remove('TAURI_SIGNING_PRIVATE_KEY_PASSWORD')
+  $process = [Diagnostics.Process]::Start($info)
+  $output = $process.StandardOutput.ReadToEndAsync(); $failure = $process.StandardError.ReadToEndAsync()
+  if (-not $process.WaitForExit(60000)) { $process.Kill(); throw 'Own Git metadata command timed out.' }
+  if ($process.ExitCode -ne 0) { throw ('Git metadata failed: ' + $failure.GetAwaiter().GetResult()) }
+  return $output.GetAwaiter().GetResult()
+}
 function Remove-OwnData([string]$Path) {
   $deadline = [DateTime]::UtcNow.AddSeconds(15)
   while (Test-Path -LiteralPath $Path) {
@@ -152,7 +166,7 @@ try {
   if ((Test-Path -LiteralPath $oldOutput) -or (Test-Path -LiteralPath ($oldOutput + '.sig'))) { throw 'Pinned old output already exists; refusing to replace an unrelated cached artifact.' }
   $manifestPath = Join-Path $bundleDirectory 'build-manifest.json'
   $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-  if ($manifest.version -ne '0.2.3' -or $manifest.target -ne $target) { throw 'Current candidate manifest mismatch.' }
+  if ($manifest.version -ne $candidateVersion -or $manifest.target -ne $target) { throw 'Current candidate manifest mismatch.' }
   foreach ($entry in $manifest.artifacts) {
     if ([IO.Path]::GetFileName($entry.file) -ne $entry.file -or [IO.Path]::GetFileName($entry.signature) -ne $entry.signature) { throw 'Unsafe current artifact name.' }
     $file = Join-Path $bundleDirectory $entry.file
@@ -220,11 +234,33 @@ fn main() {
   if ($LASTEXITCODE -or $origin -notmatch '^(https://github\.com/|git@github\.com:)yxswy57/quick-transfer(\.git)?$') { throw 'Unexpected source repository remote.' }
   & git -C $repositoryRoot cat-file -e ($oldCommit + '^{commit}') 2>$null
   if ($LASTEXITCODE) { & git -C $repositoryRoot fetch --no-tags --depth 1 origin $oldCommit; if ($LASTEXITCODE) { throw 'Cannot fetch the pinned original source.' } }
-  $archive = Join-Path $testRoot 'old-source.tar'
-  & git -C $repositoryRoot archive --format=tar ('--output=' + $archive) $oldCommit
+  $archive = Join-Path $testRoot 'old-source.zip'
+  # Archive raw Git bytes, not the runner's CRLF conversion; .NET decodes ZIP entry names as UTF-8.
+  & git -c core.autocrlf=false -c core.eol=lf -C $repositoryRoot archive --format=zip ('--output=' + $archive) $oldCommit
   if ($LASTEXITCODE) { throw 'Cannot archive original source.' }
-  & tar -xf $archive -C $oldSource
-  if ($LASTEXITCODE) { throw 'Cannot extract original source.' }
+  [IO.Compression.ZipFile]::ExtractToDirectory($archive, $oldSource, [Text.Encoding]::UTF8, $false)
+  $resourcePrefix = 'desktop/integration/macos/'
+  $expectedResourcePaths = @()
+  $verifiedResources = @()
+  foreach ($record in (Git-Utf8 @('ls-tree','-r','-z','--full-tree',$oldCommit,'--','desktop/integration/macos')).Split([char]0)) {
+    if (-not $record) { continue }
+    $separator = $record.IndexOf([char]9)
+    if ($separator -lt 0) { throw 'Unexpected Git resource record.' }
+    $header = $record.Substring(0, $separator).Split(' ')
+    $resourcePath = $record.Substring($separator + 1)
+    if ($header.Count -ne 3 -or $header[1] -ne 'blob' -or $header[0] -notin @('100644','100755') -or -not $resourcePath.StartsWith($resourcePrefix, [StringComparison]::Ordinal)) { throw 'Unexpected original resource entry.' }
+    $resourceFile = Join-Path $oldSource $resourcePath
+    if (-not (Test-Path -LiteralPath $resourceFile -PathType Leaf)) { throw ('Original UTF-8 resource path was not preserved: ' + $resourcePath) }
+    $expectedBytes = [long]((Git-Utf8 @('cat-file','-s',$header[2])).Trim())
+    $observedBlob = (Git-Utf8 @('hash-object','--no-filters','--',$resourceFile)).Trim()
+    if ((Get-Item -LiteralPath $resourceFile).Length -ne $expectedBytes -or $observedBlob -cne $header[2]) { throw ('Original resource bytes differ from Git: ' + $resourcePath) }
+    $expectedResourcePaths += $resourcePath
+    $verifiedResources += [ordered]@{ relativePath = $resourcePath; bytes = $expectedBytes; gitBlob = $header[2] }
+  }
+  if (-not $expectedResourcePaths.Count) { throw 'Original resource tree is empty.' }
+  $actualResourcePaths = @(Get-ChildItem -LiteralPath (Join-Path $oldSource 'desktop/integration/macos') -Recurse -File | ForEach-Object { [IO.Path]::GetRelativePath($oldSource, $_.FullName).Replace('\','/') })
+  if (@(Compare-Object -ReferenceObject $expectedResourcePaths -DifferenceObject $actualResourcePaths -CaseSensitive).Count) { throw 'Extracted original resource path set differs from Git.' }
+  $report.oldSourceVerification = [ordered]@{ archiveFormat = 'zip'; archiveZipSha256 = Hash $archive; resourceUtf8PathsPreserved = $true; resourceBytesMatchGit = $true; resources = $verifiedResources }
   $oldConfig = Get-Content -LiteralPath (Join-Path $oldSource 'desktop\src-tauri\tauri.conf.json') -Raw | ConvertFrom-Json
   if ($oldConfig.version -ne '0.2.2' -or $oldConfig.identifier -ne $config.identifier -or $oldConfig.plugins.updater.pubkey -ne $config.plugins.updater.pubkey -or $oldConfig.plugins.updater.endpoints[0] -ne $endpoint) { throw 'Archived original is not the expected signed 0.2.2 application.' }
   $oldCargoLock = Hash (Join-Path $oldSource 'desktop\src-tauri\Cargo.lock')
@@ -244,7 +280,7 @@ fn main() {
   Copy-Item -LiteralPath $oldOutput -Destination $oldPackage
   $oldSignature = Get-Content -LiteralPath ($oldOutput + '.sig') -Raw
   Verify-Package $oldPackage $oldSignature '0.2.2'
-  $report.oldInstaller = [ordered]@{ version = '0.2.2'; sourceCommit = $oldCommit; sourceArchiveSha256 = Hash $archive; originalSourceUnmodified = $true; lockfilesPreserved = $true; sha256 = Hash $oldPackage; signatureVerified = $true; trustedVersion = '0.2.2'; oldKnownDefectiveTestGateNotRun = $true }
+  $report.oldInstaller = [ordered]@{ version = '0.2.2'; sourceCommit = $oldCommit; sourceArchiveFormat = 'zip'; sourceArchiveZipSha256 = Hash $archive; originalSourceUnmodified = $true; resourcePathsAndBytesMatchGit = $true; lockfilesPreserved = $true; sha256 = Hash $oldPackage; signatureVerified = $true; trustedVersion = '0.2.2'; oldKnownDefectiveTestGateNotRun = $true }
   # NSIS /D must be last and unquoted. No shell processes selected file names.
   $installerProcess = Start-OwnNsis $oldPackage ('/S /D=' + $installDirectory)
   $installStarted = $true

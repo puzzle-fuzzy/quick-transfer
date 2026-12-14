@@ -18,4 +18,5 @@ if ($SignCertificateThumbprint) {
   & signtool sign /sha1 $SignCertificateThumbprint /fd SHA256 /tr https://timestamp.digicert.com /td SHA256 $dll
   if ($LASTEXITCODE) { throw 'Explorer extension signing failed' }
 }
+& (Join-Path $root 'test-classifier.ps1') -DllPath $dll -ReportPath (Join-Path $dist 'selection-verification.json')
 Get-FileHash -LiteralPath $dll -Algorithm SHA256
