@@ -78,11 +78,15 @@ public static class ShellSmokeNative {
   [DllImport("user32.dll")] public static extern bool IsChild(IntPtr parent, IntPtr child);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int command);
+  [DllImport("user32.dll", SetLastError=true)] public static extern bool PostMessage(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
+  [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT point);
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback, IntPtr argument);
   [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GUIINFO info);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window, System.Text.StringBuilder name, int count);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int length);
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int left, top, right, bottom; }
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int x, y; }
   [StructLayout(LayoutKind.Sequential)] struct GUIINFO { public uint size, flags; public IntPtr active, focus, capture, menuOwner, moveSize, caret; public RECT rect; }
   [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int x, y; public uint data, flags, time; public UIntPtr extra; }
   [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort key, scan; public uint flags, time; public UIntPtr extra; }
@@ -92,18 +96,23 @@ public static class ShellSmokeNative {
   [DllImport("user32.dll", SetLastError=true)] static extern uint SendInput(uint count, INPUT[] input, int size);
   public static IntPtr[] Windows() { var result = new List<IntPtr>(); EnumWindows(delegate(IntPtr w, IntPtr p) { result.Add(w); return true; }, IntPtr.Zero); return result.ToArray(); }
   public static uint ProcessId(IntPtr window) { uint process; GetWindowThreadProcessId(window, out process); return process; }
+  public static uint ThreadId(IntPtr window) { uint process; return GetWindowThreadProcessId(window, out process); }
+  public static string WindowClass(IntPtr window) { var text = new System.Text.StringBuilder(128); GetClassName(window, text, text.Capacity); return text.ToString(); }
+  public static IntPtr MenuOwner(IntPtr window) { GUIINFO info = new GUIINFO(); info.size = (uint)Marshal.SizeOf(typeof(GUIINFO)); return GetGUIThreadInfo(ThreadId(window), ref info) ? info.menuOwner : IntPtr.Zero; }
+  public static uint MenuFlags(IntPtr window) { GUIINFO info = new GUIINFO(); info.size = (uint)Marshal.SizeOf(typeof(GUIINFO)); return GetGUIThreadInfo(ThreadId(window), ref info) ? info.flags : 0; }
   public static bool Under(IntPtr window, IntPtr owner) { return window == owner || IsChild(owner, window); }
   public static bool OwnMenu(IntPtr window, IntPtr owner, bool newlyVisible) {
     uint ownerProcess, menuProcess;
-    uint ownerThread = GetWindowThreadProcessId(owner, out ownerProcess);
+    GetWindowThreadProcessId(owner, out ownerProcess);
     uint menuThread = GetWindowThreadProcessId(window, out menuProcess);
     if (ownerProcess != menuProcess) return false;
     IntPtr cursor = window;
     for (int i = 0; i < 16 && cursor != IntPtr.Zero; i++, cursor = GetWindow(cursor, 4)) { if (Under(cursor, owner)) return true; }
-    var name = new System.Text.StringBuilder(64); GetClassName(window, name, name.Capacity);
-    if (!newlyVisible || name.ToString() != "#32768") return false;
+    if (!newlyVisible || WindowClass(window) != "#32768") return false;
     GUIINFO info = new GUIINFO(); info.size = (uint)Marshal.SizeOf(typeof(GUIINFO));
-    return ownerThread == menuThread && GetGUIThreadInfo(ownerThread, ref info) && (info.flags & 4) != 0 && Under(info.menuOwner, owner);
+    // The frame and folder-view popup need not run on the same GUI thread.
+    // The popup's actual GUI thread must itself report this window's menu owner.
+    return GetGUIThreadInfo(menuThread, ref info) && (info.flags & 4) != 0 && Under(info.menuOwner, owner);
   }
   public static bool ShiftF10() {
     INPUT[] input = new INPUT[4];
@@ -111,17 +120,37 @@ public static class ShellSmokeNative {
     for (int i = 0; i < input.Length; i++) { input[i].type = 1; input[i].value.keyboard.key = keys[i]; input[i].value.keyboard.flags = i >= 2 ? 2u : 0u; }
     return SendInput(4, input, Marshal.SizeOf(typeof(INPUT))) == 4;
   }
+  public static bool RightClick(IntPtr owner, int x, int y) {
+    if (!Under(GetForegroundWindow(), owner)) return false;
+    POINT point = new POINT(); point.x = x; point.y = y;
+    if (!Under(WindowFromPoint(point), owner) || !SetCursorPos(x, y)) return false;
+    if (!Under(GetForegroundWindow(), owner) || !Under(WindowFromPoint(point), owner)) return false;
+    INPUT[] input = new INPUT[2];
+    input[0].type = 0; input[0].value.mouse.flags = 0x0008;
+    input[1].type = 0; input[1].value.mouse.flags = 0x0010;
+    return SendInput(2, input, Marshal.SizeOf(typeof(INPUT))) == 2;
+  }
+  public static void CancelOwnMenu(IntPtr owner) {
+    uint ownProcess = ProcessId(owner);
+    foreach (IntPtr window in Windows()) {
+      if (ProcessId(window) != ownProcess) continue;
+      IntPtr menuOwner = MenuOwner(window);
+      if (menuOwner != IntPtr.Zero && Under(menuOwner, owner)) PostMessage(menuOwner, 0x001F, IntPtr.Zero, IntPtr.Zero);
+    }
+    PostMessage(owner, 0x001F, IntPtr.Zero, IntPtr.Zero);
+  }
 }
 "@
 $shell = New-Object -ComObject Shell.Application
 $state = [ordered]@{ explorer = $null; applications = @() }
 if (Test-Path -LiteralPath $c.statePath) { $saved = Get-Content -LiteralPath $c.statePath -Raw | ConvertFrom-Json; $state.explorer = $saved.explorer; $state.applications = @($saved.applications) }
-$report = [ordered]@{ status = 'running'; stage = 'starting'; cold = $null; warm = $null; queueClearedByUI = $false; ownAppStopped = $false; ownExplorerClosed = $false; menuInvokedThroughUI = $false; directSendArgumentsUsed = $false; directExplorerCommandUsed = $false; singleShellProcessLaunchObserved = $false; errors = @() }
+$report = [ordered]@{ status = 'running'; stage = 'starting'; cold = $null; warm = $null; menuDiagnostics = @(); explorerCleanup = @(); queueClearedByUI = $false; ownAppStopped = $false; ownExplorerClosed = $false; menuInvokedThroughUI = $false; directSendArgumentsUsed = $false; directExplorerCommandUsed = $false; singleShellProcessLaunchObserved = $false; errors = @() }
 function Save-State { [IO.File]::WriteAllText($c.statePath, ($state | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($true)) }
 function Blocked([string]$Reason) { throw ('UNVERIFIED: ' + $Reason) }
 function Canonical([string]$Path) { return [IO.Path]::GetFullPath($Path).TrimEnd('\') }
 function Own-Explorer {
   if ($null -eq $state.explorer) { return $null }
+  if (-not [ShellSmokeNative]::IsWindow([IntPtr][long]$state.explorer.hwnd)) { return $null }
   $process = Get-Process -Id $state.explorer.id -ErrorAction SilentlyContinue
   if ($null -eq $process) { return $null }
   if ($process.MainModule.FileName -ne (Join-Path $env:WINDIR 'explorer.exe') -or $process.StartTime.ToUniversalTime().Ticks -ne $state.explorer.startedUtcTicks -or [ShellSmokeNative]::ProcessId([IntPtr][long]$state.explorer.hwnd) -ne $process.Id) { throw 'Own Explorer process/window identity changed.' }
@@ -214,6 +243,56 @@ function Menu-Roots([IntPtr]$Owner, [long[]]$Before) {
   }
   return $roots
 }
+function Native-WindowInfo([IntPtr]$Handle) {
+  return [ordered]@{
+    hwnd = $Handle.ToInt64(); class = [ShellSmokeNative]::WindowClass($Handle)
+    thread = [ShellSmokeNative]::ThreadId($Handle); process = [ShellSmokeNative]::ProcessId($Handle)
+    owner = [ShellSmokeNative]::GetWindow($Handle, 4).ToInt64()
+    rootOwner = [ShellSmokeNative]::GetAncestor($Handle, 3).ToInt64()
+    guiMenuOwner = [ShellSmokeNative]::MenuOwner($Handle).ToInt64()
+    guiFlags = [ShellSmokeNative]::MenuFlags($Handle)
+  }
+}
+function Record-MenuDiagnostic([IntPtr]$Owner, [long[]]$Before, [string]$Round, [string]$Trigger) {
+  $diagnostic = [ordered]@{ round = $Round; trigger = $Trigger; ownWindow = $null; foregroundIsOwn = $false; newOwnProcessWindows = @(); scopedRoots = @(); diagnosticError = $null }
+  try {
+    if ($null -eq (Own-Explorer)) { throw 'Own Explorer location could not be verified for diagnostics.' }
+    $diagnostic.ownWindow = Native-WindowInfo $Owner
+    $diagnostic.foregroundIsOwn = [ShellSmokeNative]::Under([ShellSmokeNative]::GetForegroundWindow(), $Owner)
+    foreach ($handle in [ShellSmokeNative]::Windows()) {
+      # Excluded candidates expose only native metadata, never their UI names,
+      # titles or contents. Existing/other-process desktop windows are omitted.
+      if ($Before -contains $handle.ToInt64() -or -not [ShellSmokeNative]::IsWindowVisible($handle) -or [ShellSmokeNative]::ProcessId($handle) -ne $state.explorer.id) { continue }
+      if ($diagnostic.newOwnProcessWindows.Count -ge 24) { break }
+      $info = Native-WindowInfo $handle
+      $info.provenOwnedMenu = [ShellSmokeNative]::OwnMenu($handle, $Owner, $true)
+      $diagnostic.newOwnProcessWindows += $info
+    }
+    $conditions = [System.Windows.Automation.Condition[]]@(
+      [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem),
+      [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Menu),
+      [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button))
+    $condition = [System.Windows.Automation.OrCondition]::new($conditions)
+    foreach ($root in (Menu-Roots $Owner $Before)) {
+      $entry = [ordered]@{ hwnd = $root.Current.NativeWindowHandle; class = $root.Current.ClassName; controls = @() }
+      foreach ($item in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)) {
+        if ($entry.controls.Count -ge 80) { break }
+        [object]$pattern = $null
+        $canInvoke = $item.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)
+        $name = [string]$item.Current.Name
+        if ($name.Length -gt 160) { $name = $name.Substring(0, 160) }
+        $entry.controls += [ordered]@{ name = $name; type = $item.Current.ControlType.ProgrammaticName; class = $item.Current.ClassName; offscreen = $item.Current.IsOffscreen; invoke = $canInvoke }
+      }
+      $diagnostic.scopedRoots += $entry
+    }
+  } catch { $diagnostic.diagnosticError = 'Own-window diagnostic failed (HRESULT ' + $_.Exception.HResult + ').' }
+  $report.menuDiagnostics += $diagnostic
+}
+function Confirm-SelectedPaths($Window, $Selected) {
+  $actual = @($Window.Document.SelectedItems() | ForEach-Object { Canonical $_.Path })
+  $expected = @($Selected | ForEach-Object { Canonical $_.path })
+  if ($actual.Count -ne 2 -or @(Compare-Object ($actual | Sort-Object) ($expected | Sort-Object)).Count) { throw 'Explorer did not actually select exactly the two intended files.' }
+}
 function Find-Menu([IntPtr]$Owner, [string[]]$Names, [long[]]$Before) {
   $condition = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)
   $matches = @()
@@ -243,6 +322,7 @@ function Send-Selection([string]$Round) {
     [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::DataItem))
   $selected = @($c.fixtures | Where-Object { $_.round -eq $Round })
   $first = $true
+  $lastItem = $null
   foreach ($fixture in $selected) {
     $parsed = $window.Document.Folder.ParseName($fixture.name)
     $names = @($fixture.name, [IO.Path]::GetFileNameWithoutExtension($fixture.name), [string]$parsed.Name) | Select-Object -Unique
@@ -252,29 +332,46 @@ function Send-Selection([string]$Round) {
     if (-not $matches[0].TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) { Blocked 'Explorer list item lacks SelectionItemPattern.' }
     if ($first) { ([System.Windows.Automation.SelectionItemPattern]$pattern).Select(); $first = $false } else { ([System.Windows.Automation.SelectionItemPattern]$pattern).AddToSelection() }
     $matches[0].SetFocus()
+    $lastItem = $matches[0]
   }
-  $actual = @($window.Document.SelectedItems() | ForEach-Object { Canonical $_.Path })
-  $expected = @($selected | ForEach-Object { Canonical $_.path })
-  if ($actual.Count -ne 2 -or @(Compare-Object ($actual | Sort-Object) ($expected | Sort-Object)).Count) { throw 'Explorer did not actually select exactly the two intended files.' }
-  if (-not [ShellSmokeNative]::Under([ShellSmokeNative]::GetForegroundWindow(), $owner)) { Blocked 'Owned Explorer could not acquire foreground input.' }
-  $beforeMenus = @([ShellSmokeNative]::Windows() | Where-Object { [ShellSmokeNative]::IsWindowVisible($_) } | ForEach-Object { $_.ToInt64() })
-  if (-not [ShellSmokeNative]::ShiftF10()) { Blocked 'Windows did not accept the context-menu keyboard input.' }
-  $deadline = [DateTime]::UtcNow.AddSeconds(10)
-  $expanded = $false
-  do {
-    $item = Find-Menu $owner @('发送到其他设备') $beforeMenus
-    if ($null -ne $item) {
-      # A popup disappearing during Invoke can invalidate its UIA element. The
-      # actual native queue/window result remains mandatory before any pass.
-      try { Invoke-Element $item } catch { if ($_.Exception.Message.StartsWith('UNVERIFIED:')) { throw } }
-      return [ordered]@{ selectedFiles = @($selected.name); selectedPathsVerified = $true; actualMenuInvoked = $true; showMoreOptionsInvoked = $expanded }
+  foreach ($trigger in @('shift_f10','right_click')) {
+    if ($null -eq (Own-Explorer)) { Blocked 'Owned Explorer location changed before context-menu input.' }
+    if ($trigger -eq 'right_click') {
+      [ShellSmokeNative]::CancelOwnMenu($owner)
+      Start-Sleep -Milliseconds 200
+      [void][ShellSmokeNative]::SetForegroundWindow($owner)
+      $lastItem.SetFocus()
     }
-    if (-not $expanded) {
-      $more = Find-Menu $owner @('Show more options','显示更多选项') $beforeMenus
-      if ($null -ne $more) { Invoke-Element $more; $expanded = $true }
+    Confirm-SelectedPaths $window $selected
+    if (-not [ShellSmokeNative]::Under([ShellSmokeNative]::GetForegroundWindow(), $owner)) { Blocked 'Owned Explorer could not acquire foreground input.' }
+    $beforeMenus = @([ShellSmokeNative]::Windows() | Where-Object { [ShellSmokeNative]::IsWindowVisible($_) } | ForEach-Object { $_.ToInt64() })
+    if ($trigger -eq 'shift_f10') {
+      if (-not [ShellSmokeNative]::ShiftF10()) { Blocked 'Windows did not accept the context-menu keyboard input.' }
+    } else {
+      $point = $lastItem.GetClickablePoint()
+      if (-not $lastItem.Current.BoundingRectangle.Contains($point) -or -not $root.Current.BoundingRectangle.Contains($point)) { Blocked 'Selected item clickable point is outside its owned Explorer bounds.' }
+      if (-not [ShellSmokeNative]::RightClick($owner, [int]$point.X, [int]$point.Y)) { Blocked 'Selected item point/foreground was not owned, or actual right-button input was unavailable.' }
     }
-    Start-Sleep -Milliseconds 200
-  } while ([DateTime]::UtcNow -lt $deadline)
+    $deadline = [DateTime]::UtcNow.AddSeconds(6)
+    $expanded = $false
+    do {
+      $item = Find-Menu $owner @('发送到其他设备') $beforeMenus
+      if ($null -ne $item) {
+        Confirm-SelectedPaths $window $selected
+        Record-MenuDiagnostic $owner $beforeMenus $Round $trigger
+        # A popup disappearing during Invoke can invalidate its UIA element.
+        # The real native queue/window result remains mandatory before any pass.
+        try { Invoke-Element $item } catch { if ($_.Exception.Message.StartsWith('UNVERIFIED:')) { throw } }
+        return [ordered]@{ selectedFiles = @($selected.name); selectedPathsVerified = $true; actualMenuInvoked = $true; trigger = $trigger; showMoreOptionsInvoked = $expanded }
+      }
+      if (-not $expanded) {
+        $more = Find-Menu $owner @('Show more options','显示更多选项') $beforeMenus
+        if ($null -ne $more) { Invoke-Element $more; $expanded = $true }
+      }
+      Start-Sleep -Milliseconds 200
+    } while ([DateTime]::UtcNow -lt $deadline)
+    Record-MenuDiagnostic $owner $beforeMenus $Round $trigger
+  }
   Blocked 'The actual owned Explorer context menu/legacy menu command was not accessible.'
 }
 function Cleanup([bool]$UseUI) {
@@ -300,17 +397,37 @@ function Cleanup([bool]$UseUI) {
     } catch { $cleanupErrors += 'Owned application process cleanup failed identity/exit validation.' }
   }
   $report.ownAppStopped = @((Get-Process -Name 'quick-transfer-desktop' -ErrorAction SilentlyContinue)).Count -eq 0
+  $close = [ordered]@{ initialWindowPresent = $false; quitAttempted = $false; quitHresult = $null; closeMessageSent = $false; finalWindowPresent = $null; errorHresult = $null }
   try {
     if ($null -ne $state.explorer) {
-      $window = Own-Explorer
-      if ($null -ne $window) { $window.Quit() }
-      elseif ([ShellSmokeNative]::IsWindow([IntPtr][long]$state.explorer.hwnd)) { throw 'Owned Explorer changed location; refusing to close another view.' }
-      $deadline = [DateTime]::UtcNow.AddSeconds(10)
-      while ([ShellSmokeNative]::IsWindow([IntPtr][long]$state.explorer.hwnd) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
-      $report.ownExplorerClosed = -not [ShellSmokeNative]::IsWindow([IntPtr][long]$state.explorer.hwnd)
+      $handle = [IntPtr][long]$state.explorer.hwnd
+      $close.initialWindowPresent = [ShellSmokeNative]::IsWindow($handle)
+      if ($close.initialWindowPresent) {
+        $window = Own-Explorer
+        if ($null -eq $window) { throw 'Owned Explorer location changed; refusing to close another view.' }
+        [ShellSmokeNative]::CancelOwnMenu($handle)
+        Start-Sleep -Milliseconds 200
+        $close.quitAttempted = $true
+        # Explorer can disconnect its COM proxy while Quit closes the window.
+        # Always observe the native HWND, including after that exception.
+        try { $window.Quit() } catch { $close.quitHresult = $_.Exception.HResult }
+        $deadline = [DateTime]::UtcNow.AddSeconds(5)
+        while ([ShellSmokeNative]::IsWindow($handle) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
+        if ([ShellSmokeNative]::IsWindow($handle)) {
+          # This is the normal close message to one exact, revalidated private
+          # folder window. Never stop the shared explorer.exe process.
+          if ($null -eq (Own-Explorer)) { throw 'Owned Explorer path could not be revalidated before WM_CLOSE.' }
+          $close.closeMessageSent = [ShellSmokeNative]::PostMessage($handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+          $deadline = [DateTime]::UtcNow.AddSeconds(10)
+          while ([ShellSmokeNative]::IsWindow($handle) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
+        }
+      }
+      $close.finalWindowPresent = [ShellSmokeNative]::IsWindow($handle)
+      $report.ownExplorerClosed = -not $close.finalWindowPresent
       if (-not $report.ownExplorerClosed) { throw 'Owned Explorer did not close.' }
     }
-  } catch { $cleanupErrors += 'Owned Explorer cleanup could not be safely confirmed.' }
+  } catch { $close.errorHresult = $_.Exception.HResult; $cleanupErrors += 'Owned Explorer cleanup could not be safely confirmed (HRESULT ' + $_.Exception.HResult + ').' }
+  $report.explorerCleanup += $close
   return $cleanupErrors
 }
 if ($Mode -eq 'Recover') {
@@ -397,6 +514,7 @@ if (-not $result.ownAppStopped -or -not $result.ownExplorerClosed) {
     $recovered = Get-Content -LiteralPath $recoverReport -Raw | ConvertFrom-Json
     $result.ownAppStopped = $recovered.ownAppStopped; $result.ownExplorerClosed = $recovered.ownExplorerClosed
     $result.errors += @($recovered.errors)
+    if ($null -ne $result.PSObject.Properties['explorerCleanup']) { $result.explorerCleanup += @($recovered.explorerCleanup) }
   }
 }
 $report = [ordered]@{ schemaVersion = 1; run = $env:GITHUB_RUN_ID; status = $result.status; parentVerifiedInstallationRequired = $true; explorerInteractiveSelectionVerified = $result.status -eq 'passed'; realOldToNewUpgrade = $false; realTwoDeviceTransferVerified = $false; fixtures = $fixtures; result = $result }
