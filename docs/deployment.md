@@ -64,7 +64,7 @@ bun web/e2e/production-smoke.ts
 
 ## GitHub 同步状态
 
-2026-12-14 用户完成登录后，实际核对 GitHub CLI 当前账号为 `yxswy57`、Git 协议为 HTTPS。已创建私有仓库 [yxswy57/quick-transfer](https://github.com/yxswy57/quick-transfer)，本机 `origin` 指向 `https://github.com/yxswy57/quick-transfer.git`，默认分支为 `main`，当前账号具有 ADMIN 权限。
+2026-12-14 用户完成登录后，实际核对 GitHub CLI 当前账号为 `yxswy57`、Git 协议为 HTTPS。仓库 [yxswy57/quick-transfer](https://github.com/yxswy57/quick-transfer) 最初创建为私有，随后按用户明确要求改为公开；当前可见性为 PUBLIC，可匿名访问。本机 `origin` 指向 `https://github.com/yxswy57/quick-transfer.git`，默认分支为 `main`，当前账号具有 ADMIN 权限。
 
 首次正常推送保留了从初始化到 `69fc1392aa3582524cb6382db392dae50fdeeb15` 的全部 45 个提交，并建立本地 `main` 对 `origin/main` 的跟踪；本同步说明作为后续中文提交继续正常推送，不强推或重写历史。该次推送不重新部署线上应用，生产仍为 `0.1.1` / `53780fceae5d8b9dd85f5aaf20cfc09326521e83`。
 

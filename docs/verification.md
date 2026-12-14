@@ -166,3 +166,9 @@
 用户完成登录后，实际核对 `gh api user --jq .login` 为 `yxswy57`、Git 协议为 HTTPS。目标私有仓库 `yxswy57/quick-transfer` 已创建，默认分支为 `main`，当前账号权限为 ADMIN。
 
 本地 `git fsck --connectivity-only` 通过，首次推送保留 45 个线性提交；远端此前为空，正常 `git push -u origin main` 成功，没有强推、覆盖历史或切换其他工作区。当前及历史均无 Actions workflow，无现有生产分支工作流需要迁移；本次不新增占位 Actions，不触发生产发布。此记录随中文提交继续推送，最后核对本地 `main` 与远端 `main` 提交一致、工作区干净。
+
+## 2026-12-14 仓库公开
+
+用户明确要求将本项目设为公开。已核对 `yxswy57/quick-transfer` 归属与 ADMIN 权限，通过 GitHub CLI 将可见性从 PRIVATE 改为 PUBLIC。随后 GitHub 元数据返回 `isPrivate=false` / `visibility=PUBLIC`，不携带认证信息的独立请求也成功读取同一仓库并确认 `private=false` / `visibility=public`，默认分支仍为 `main`。
+
+同步更新项目文档与公开源码入口，以中文提交正常推送 `main`。没有重写 Git 历史、增加 Actions 工作流或重新部署应用；线上仍为已验收的 `0.1.1`。该变更仅涉及仓库设置与说明，验证为可见性、匿名读取、Git 差异及远端提交核对。

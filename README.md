@@ -15,6 +15,8 @@
 
 项目路径为 `/Users/yxswy/Documents/yxswy57/quick-transfer`，`yxswy57` 是项目总目录。只有项目名称要求小写短横线，内部按技术栈规范命名。
 
+公开源码仓库：[yxswy57/quick-transfer](https://github.com/yxswy57/quick-transfer)。
+
 正式网页已部署到 [transfer.yxswy.com](https://transfer.yxswy.com)，当前版本 `0.1.1`。提供待发项移除、网络超时与连接恢复、受限存储回退、使用帮助及主动复制的排障信息。生产配置见 [deploy/production.env.example](deploy/production.env.example)，发布版本、服务管理和验收边界见 [域名与部署](docs/deployment.md)。
 
 ## 本地开发
