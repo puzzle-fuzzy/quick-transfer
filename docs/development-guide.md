@@ -24,7 +24,7 @@
 
 GitHub 目标为 `yxswy57/quick-transfer`，本仓库已按用户明确要求公开。先核对目标仓库与账号权限，保留本地与现有远端历史，通过对应本地检查后正常推送 `main`，不强推，不改投其他账号。
 
-GitHub Actions 工作流仅在 `prod` 分支维护，唯一外部触发为 `push` 到 `prod`；`main` 不包含 `.github/workflows/*.yml` 或 `.yaml`。当前项目尚无 Actions 工作流，不为迁移建立占位工作流。以后合入主分支代码时保留生产分支专属工作流，不把它合回 `main`，也不强制重置 `prod`。本地验证及部署脚本可保留在 `main`。
+GitHub Actions 工作流仅在 `prod` 分支维护，唯一外部触发为 `push` 到 `prod`；`main` 不包含 `.github/workflows/*.yml` 或 `.yaml`。本项目已在prod配置Windows桌面真实构建工作流，不自动部署网页。以后合入主分支代码时保留生产分支专属工作流，不把它合回 `main`，也不强制重置 `prod`。本地验证及部署脚本可保留在 `main`。
 
 - 初始化、独立需求、独立问题分别提交；相关实现与必要验证属于同一个提交。
 - 提交说明使用中文，可保留 `feat:`、`fix:`、`docs:`、`chore:` 等类型前缀。
