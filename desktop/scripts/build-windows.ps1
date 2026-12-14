@@ -3,16 +3,23 @@ param(
   [switch]$SkipInstall,
   [switch]$RequireSigning,
   [switch]$TestInstall,
+  [switch]$TestShell,
+  [switch]$TestUpdate,
   [string]$SignCertificateThumbprint = ''
 )
 $ErrorActionPreference = 'Stop'
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'Run this build on Windows with Visual Studio C++ and Windows SDK installed.' }
+if ($TestShell -and -not $TestInstall) { throw 'Explorer selection verification requires -TestInstall.' }
 $repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $desktopRoot = Join-Path $repositoryRoot 'desktop'
 $manifest = Join-Path $desktopRoot 'src-tauri\Cargo.toml'
 $target = @{ x64 = 'x86_64-pc-windows-msvc'; ARM64 = 'aarch64-pc-windows-msvc' }[$Architecture]
 $previousInstallReport = Join-Path $desktopRoot "src-tauri\target\$target\release\bundle\nsis\install-verification.json"
 if (Test-Path -LiteralPath $previousInstallReport -PathType Leaf) { Remove-Item -LiteralPath $previousInstallReport -Force }
+foreach ($name in @('shell-verification.json','update-verification.json','windows-update-before.png','windows-update-after.png')) {
+  $oldUpdateEvidence = Join-Path ([IO.Path]::GetDirectoryName($previousInstallReport)) $name
+  if (Test-Path -LiteralPath $oldUpdateEvidence -PathType Leaf) { Remove-Item -LiteralPath $oldUpdateEvidence -Force }
+}
 $config = Get-Content -LiteralPath (Join-Path $desktopRoot 'src-tauri\tauri.conf.json') -Raw | ConvertFrom-Json
 if (-not $config.bundle.windows.nsis.installerHooks) { throw 'Wire the Explorer integration installerHooks in tauri.conf.json before packaging.' }
 if ($config.bundle.windows.nsis.installMode -ne 'currentUser') { throw 'The integration currently supports currentUser installers only.' }
@@ -60,9 +67,20 @@ try {
   if ($LASTEXITCODE) { throw 'Cannot determine source commit.' }
   [ordered]@{ schemaVersion = 1; version = $config.version; commit = $commit; target = $target; artifacts = @($artifacts) } |
     ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $bundleDirectory 'build-manifest.json') -Encoding utf8
+  $verificationErrors = [Collections.Generic.List[string]]::new()
   if ($TestInstall) {
     if ($installers.Count -ne 1) { throw 'Install smoke requires exactly one installer.' }
-    & (Join-Path $PSScriptRoot 'test-windows-install.ps1') -InstallerPath $installers[0].FullName -Architecture $Architecture -ReportPath (Join-Path $bundleDirectory 'install-verification.json')
+    try {
+      & (Join-Path $PSScriptRoot 'test-windows-install.ps1') -InstallerPath $installers[0].FullName -Architecture $Architecture -TestShell:$TestShell -ReportPath (Join-Path $bundleDirectory 'install-verification.json')
+    } catch { $verificationErrors.Add($_.Exception.Message) }
   }
+  if ($TestUpdate) {
+    if ($Architecture -ne 'x64' -or $installers.Count -ne 1) { throw 'Update smoke currently requires one x64 installer.' }
+    # Each verification owns its preflight and cleanup. Keep independent results.
+    try {
+      & (Join-Path $PSScriptRoot 'test-windows-update.ps1') -CurrentInstallerPath $installers[0].FullName -ReportPath (Join-Path $bundleDirectory 'update-verification.json')
+    } catch { $verificationErrors.Add($_.Exception.Message) }
+  }
+  if ($verificationErrors.Count) { throw ('Windows verification failed: ' + ($verificationErrors -join '; ')) }
   Write-Host "Windows installer and updater artifacts: $bundleDirectory"
 } finally { Pop-Location }

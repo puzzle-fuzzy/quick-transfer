@@ -1,10 +1,23 @@
 # quick-transfer
 
-免登录文件快传：网页使用房间码，桌面首版使用局域网设备发现。
+免登录文件快传。网页通过8位房间码配对；桌面版在局域网自动发现设备。
 
-桌面实现与测试安装包正在验收，使用范围、构建和签名边界见 [桌面首版](docs/desktop-plan.md) 与 [桌面验证](docs/desktop-verification.md)。网页能力如下。
+## 桌面测试版 0.2.3
 
-两个网页之间的免登录文件快传。发送方创建房间，接收方输入 8 位房间码或打开房间链接，连接就绪后选择并确认传输。
+| 平台 | 安装包 |
+| --- | --- |
+| Mac · Apple芯片 | [下载DMG](https://transfer.yxswy.com/desktop/downloads/quick-transfer_0.2.3_macos-aarch64.dmg) |
+| Windows · x64 | [下载安装器](https://transfer.yxswy.com/desktop/downloads/quick-transfer_0.2.3_windows-x64-setup.exe) |
+
+双方安装并运行快传，允许系统请求的本地网络访问。在文件管理器右键选择“发送到其他设备”，选设备后由对方勾选并接收。Mac入口为服务“发送到其他设备（快传）”；Windows11位于“显示更多选项”。也可直接在窗口选择文件。每次最多32个文件，单文件最多300 MB，文件夹后续支持。
+
+Mac已完成正常授权后的原生双向收发与真实旧版一键升级；Windows已在真实Windows CI完成安装、原生窗口启动与卸载验证。真实Mac与Windows双电脑右键链路、Windows界面内旧版升级仍待验收。当前缺少Developer ID/公证与Windows发布者签名，安装时可能有系统提示；项目更新包另有独立可信签名。
+
+[验收记录](docs/desktop-verification.md) · [摘要清单](https://transfer.yxswy.com/desktop/checksums.json) · [构建与发布](docs/desktop-release.md)
+
+## 网页版
+
+打开[transfer.yxswy.com](https://transfer.yxswy.com)。发送方创建房间，接收方输入8位房间码或打开房间链接，连接就绪后选择并确认传输。
 
 - 电脑与手机网页，多文件顺序传输，每批最多 32 个文件。
 - 单文件上限 300,000,000 字节（300 MB），支持零字节文件。
@@ -16,8 +29,6 @@
 - 房间地址为 `/#/room/12345678`，支持复制链接。网址只包含房间号，身份凭据仍由标签页独立保留。
 - 刷新自动恢复原房间，短断保留 120 秒；已接收的浏览器文件副本可恢复保存入口。
 - Rust 负责房间、信令、资源边界与中转，网页使用 TypeScript / React。
-
-项目路径为 `/Users/yxswy/Documents/yxswy57/quick-transfer`，`yxswy57` 是项目总目录。只有项目名称要求小写短横线，内部按技术栈规范命名。
 
 公开源码仓库：[yxswy57/quick-transfer](https://github.com/yxswy57/quick-transfer)。
 

@@ -1,6 +1,7 @@
 param(
   [Parameter(Mandatory = $true)][string]$InstallerPath,
   [ValidateSet('x64','ARM64')][string]$Architecture = 'x64',
+  [switch]$TestShell,
   [string]$ReportPath = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -189,6 +190,17 @@ fn main() {
   $uninstallEntries = @(Application-UninstallEntries)
   if ($uninstallEntries.Count -ne 1 -or $uninstallEntries[0].hive -ne 'CurrentUser' -or $uninstallEntries[0].location.Trim('"') -ne $installDirectory -or $uninstallEntries[0].version -ne $config.version) { throw 'Installed current-user uninstall registration mismatch.' }
   $report.registration = [ordered]@{ currentUserOnly = $true; verb = $true; clsid = $true; versionedDll = $true; mainPeMachine = $machine; dllPeMachine = $dllMachine; productVersion = $productVersion }
+  if ($TestShell) {
+    $shellReportPath = Join-Path ([IO.Path]::GetDirectoryName($installer)) 'shell-verification.json'
+    try {
+      & (Join-Path $PSScriptRoot 'test-windows-shell.ps1') -MainExecutable $mainExecutable -FixtureDir (Join-Path $testRoot 'shell-fixtures') -ReportPath $shellReportPath
+    } finally {
+      if (Test-Path -LiteralPath $shellReportPath -PathType Leaf) {
+        $shellReport = Get-Content -LiteralPath $shellReportPath -Raw | ConvertFrom-Json
+        $report.explorerInteractiveSelectionVerified = $shellReport.status -eq 'passed' -and $shellReport.explorerInteractiveSelectionVerified -eq $true
+      }
+    }
+  }
   $ownedProcess = Start-ExactExecutable $mainExecutable '' $installDirectory
   $ownedStart = $ownedProcess.StartTime.ToUniversalTime().Ticks
   $deadline = [DateTime]::UtcNow.AddSeconds(20)
@@ -200,7 +212,7 @@ fn main() {
   } while ($window -eq [IntPtr]::Zero -and [DateTime]::UtcNow -lt $deadline)
   if ($window -ne [IntPtr]::Zero -and $ownedProcess.MainWindowTitle -ne '快传') { throw 'Own native window has an unexpected title.' }
   $interactive = [Environment]::UserInteractive -and $ownedProcess.SessionId -eq [Diagnostics.Process]::GetCurrentProcess().SessionId
-  $report.startup = [ordered]@{ pid = $ownedProcess.Id; startedWithFileArguments = $false; freshApplicationData = $true; mainWindowHandleFound = $window -ne [IntPtr]::Zero; mainWindowTitle = $ownedProcess.MainWindowTitle; interactiveSession = $interactive; nativeWindowVerified = $window -ne [IntPtr]::Zero -and $interactive; outcome = $(if ($window -ne [IntPtr]::Zero -and $interactive) { 'native_window_started' } else { 'process_only_native_UI_not_verified' }) }
+  $report.startup = [ordered]@{ pid = $ownedProcess.Id; startedWithFileArguments = $false; freshApplicationData = -not $TestShell; mainWindowHandleFound = $window -ne [IntPtr]::Zero; mainWindowTitle = $ownedProcess.MainWindowTitle; interactiveSession = $interactive; nativeWindowVerified = $window -ne [IntPtr]::Zero -and $interactive; outcome = $(if ($window -ne [IntPtr]::Zero -and $interactive) { 'native_window_started' } else { 'process_only_native_UI_not_verified' }) }
 } catch {
   $errors.Add($_.Exception.Message)
 } finally {
