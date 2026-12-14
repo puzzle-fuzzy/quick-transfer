@@ -28,6 +28,11 @@ try {
   & (Join-Path $desktopRoot 'integration\windows\build.ps1') -Architecture $Architecture -SignCertificateThumbprint $SignCertificateThumbprint
   & cargo +1.100.0 fmt --manifest-path $manifest --all -- --check
   if ($LASTEXITCODE) { throw 'Desktop Rust formatting check failed.' }
+  # Run the protocol crate's own Windows tests, not only its compilation as a desktop dependency.
+  & cargo +1.100.0 test --locked -p quick-transfer-lan --target $target
+  if ($LASTEXITCODE) { throw 'Windows LAN protocol tests failed.' }
+  & cargo +1.100.0 clippy --locked -p quick-transfer-lan --target $target --all-targets -- -D warnings
+  if ($LASTEXITCODE) { throw 'Windows LAN protocol Clippy check failed.' }
   & cargo +1.100.0 test --locked --manifest-path $manifest --target $target
   if ($LASTEXITCODE) { throw 'Desktop Rust tests failed.' }
   & cargo +1.100.0 clippy --locked --manifest-path $manifest --target $target --all-targets -- -D warnings
