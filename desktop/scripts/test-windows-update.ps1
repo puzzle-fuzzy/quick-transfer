@@ -95,26 +95,6 @@ function Own-CleanupDiagnostics {
       }
     } catch { $unreadableModuleProcesses += 1 }
   }
-  $ownProcessMetadata = @()
-  $processMetadataUnavailable = $false
-  try {
-    $ownedIds = [Collections.Generic.HashSet[int]]::new()
-    if ($null -ne $oldProcess) { [void]$ownedIds.Add($oldProcess.Id) }
-    if ($null -ne $report.ui -and $report.ui.newPid) { [void]$ownedIds.Add([int]$report.ui.newPid) }
-    $candidates = @(Get-CimInstance Win32_Process -Filter "Name = 'msedgewebview2.exe' OR Name = 'quick-transfer-desktop.exe'")
-    for ($depth = 0; $depth -lt 16; $depth++) {
-      $changed = $false
-      foreach ($candidate in $candidates) {
-        if ($ownedIds.Contains([int]$candidate.ParentProcessId) -and $ownedIds.Add([int]$candidate.ProcessId)) { $changed = $true }
-      }
-      if (-not $changed) { break }
-    }
-    foreach ($candidate in $candidates) {
-      if ($ownedIds.Contains([int]$candidate.ProcessId)) {
-        $ownProcessMetadata += [ordered]@{ id = $candidate.ProcessId; parentId = $candidate.ParentProcessId; name = $candidate.Name; executable = $candidate.ExecutablePath; workingDirectory = $null; workingDirectoryEvidence = 'Not exposed by supported Win32_Process metadata; StartInfo is not treated as the actual current directory.' }
-      }
-    }
-  } catch { $processMetadataUnavailable = $true }
   $pendingOwnDeletes = @()
   $system = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
   try {
@@ -129,7 +109,7 @@ function Own-CleanupDiagnostics {
       } finally { $session.Dispose() }
     }
   } finally { $system.Dispose() }
-  return [ordered]@{ remainingRegistrations = $registrations; installDirectoryExists = (Test-Path -LiteralPath $installDirectory); relativeLeftovers = $leftovers; processesWithOwnedModules = $moduleOwners; moduleReadUnavailableCount = $unreadableModuleProcesses; ownProcessAndWebViewDescendants = $ownProcessMetadata; processMetadataUnavailable = $processMetadataUnavailable; oldConfiguredStartDirectory = $installDirectory; ownedPendingRebootDeletes = $pendingOwnDeletes; sharedProcessesTerminated = $false }
+  return [ordered]@{ remainingRegistrations = $registrations; installDirectoryExists = (Test-Path -LiteralPath $installDirectory); relativeLeftovers = $leftovers; processesWithOwnedModules = $moduleOwners; moduleReadUnavailableCount = $unreadableModuleProcesses; workingDirectoryEvidence = 'Actual process current directories are not exposed by supported process metadata; StartInfo is not treated as actual CWD.'; oldConfiguredStartDirectory = $installDirectory; ownedPendingRebootDeletes = $pendingOwnDeletes; sharedProcessesTerminated = $false }
 }
 function Start-OwnTool([string]$File, [string[]]$Arguments, [string]$WorkingDirectory, [bool]$StripSigningEnvironment = $true) {
   $info = [Diagnostics.ProcessStartInfo]::new()
