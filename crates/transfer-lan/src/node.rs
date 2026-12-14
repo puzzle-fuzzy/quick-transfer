@@ -146,6 +146,18 @@ struct Transfers {
     reports: Vec<TransferReport>,
 }
 
+impl Transfers {
+    /// Transfer ids share one local namespace across both directions and the
+    /// retained terminal history. A peer cannot choose another local job's id.
+    fn contains_id(&self, id: &str) -> bool {
+        self.pending.contains_key(id)
+            || self.sessions.contains_key(id)
+            || self.outgoing.contains_key(id)
+            || self.outgoing_reports.contains_key(id)
+            || self.reports.iter().any(|report| report.id == id)
+    }
+}
+
 struct Inner {
     config: LanConfig,
     identity: Identity,
@@ -426,32 +438,36 @@ impl LanNode {
                 path,
             ));
         }
-        let id = random_id()?;
         let local = CancellationToken::new();
-        self.inner
-            .transfers
-            .lock()
-            .await
-            .outgoing
-            .insert(id.clone(), local.clone());
-        self.inner.transfers.lock().await.outgoing_reports.insert(
-            id.clone(),
-            TransferReport {
-                id: id.clone(),
-                files: plans
-                    .iter()
-                    .map(|(plan, _)| FileOutcome {
-                        id: plan.id.clone(),
-                        name: plan.name.clone(),
-                        status: FileStatus::Pending,
-                        bytes: 0,
-                        sha256: String::new(),
-                        path: None,
-                        error: None,
-                    })
-                    .collect(),
-            },
-        );
+        let id = {
+            let mut transfers = self.inner.transfers.lock().await;
+            let id = loop {
+                let candidate = random_id()?;
+                if !transfers.contains_id(&candidate) {
+                    break candidate;
+                }
+            };
+            transfers.outgoing.insert(id.clone(), local.clone());
+            transfers.outgoing_reports.insert(
+                id.clone(),
+                TransferReport {
+                    id: id.clone(),
+                    files: plans
+                        .iter()
+                        .map(|plan| FileOutcome {
+                            id: plan.0.id.clone(),
+                            name: plan.0.name.clone(),
+                            status: FileStatus::Pending,
+                            bytes: 0,
+                            sha256: String::new(),
+                            path: None,
+                            error: None,
+                        })
+                        .collect(),
+                },
+            );
+            id
+        };
         emit(
             &self.inner,
             LanEvent::TransferStarted {
@@ -843,8 +859,7 @@ async fn prepare(
     {
         let mut transfers = state.transfers.lock().await;
         if transfers.pending.len() + transfers.sessions.len() >= 4
-            || transfers.pending.contains_key(&request.id)
-            || transfers.sessions.contains_key(&request.id)
+            || transfers.contains_id(&request.id)
         {
             return Err(ApiError(StatusCode::CONFLICT, "BUSY"));
         }

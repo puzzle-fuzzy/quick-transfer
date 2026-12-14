@@ -289,3 +289,208 @@ async fn authenticated_certificate_cannot_claim_another_devices_fingerprint() {
     sender.shutdown().await;
     receiver.shutdown().await;
 }
+
+async fn wait_offer(node: &LanNode) -> IncomingOffer {
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(offer) = node.pending_offers().await.into_iter().next() {
+                return offer;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("receiver must see the original offer")
+}
+
+#[tokio::test]
+async fn reverse_prepare_cannot_reuse_an_outgoing_or_historical_transfer_and_file_id() {
+    let (sender_directory, sender) = test_node("local", Duration::from_secs(5)).await;
+    let (_receiver_directory, receiver) = test_node("remote", Duration::from_secs(5)).await;
+    let sender = Arc::new(sender);
+    let receiver = Arc::new(receiver);
+    let local = sender.local_device();
+    let remote = receiver.local_device();
+    let reverse = client(&receiver.inner, &local.fingerprint, Duration::from_secs(2)).unwrap();
+    // Register the real remote certificate so the public send path uses a TLS-
+    // authenticated device rather than a hand-inserted registry entry.
+    assert!(
+        reverse
+            .post(url(&local, "register"))
+            .json(&receiver.inner.info)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let source = sender_directory.path().join("outgoing.bin");
+    let bytes = b"original outgoing bytes must survive reverse prepare";
+    tokio::fs::write(&source, bytes).await.unwrap();
+    let mut events = sender.subscribe();
+    let source_for_send = source.clone();
+    let active_sender = sender.clone();
+    let sending = tokio::spawn(async move {
+        active_sender
+            .send(remote, vec![source_for_send], CancellationToken::new())
+            .await
+    });
+    let offer = wait_offer(&receiver).await;
+    {
+        let transfers = sender.inner.transfers.lock().await;
+        assert!(transfers.outgoing.contains_key(&offer.id));
+        assert!(transfers.outgoing_reports.contains_key(&offer.id));
+        assert!(transfers.reports.is_empty());
+    }
+    let attack = Prepare {
+        id: offer.id.clone(),
+        info: receiver.inner.info.clone(),
+        files: offer.files.clone(),
+    };
+    let response = reverse
+        .post(url(&local, "prepare"))
+        .json(&attack)
+        .send()
+        .await
+        .expect("reused outgoing id must be rejected before asking for consent");
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(sender.pending_offers().await.is_empty());
+    assert!(sender.reports().await.is_empty());
+    assert_eq!(tokio::fs::read(&source).await.unwrap(), bytes);
+    receiver
+        .respond(
+            &offer.id,
+            offer.files.iter().map(|file| file.id.clone()).collect(),
+        )
+        .await
+        .unwrap();
+    let report = timeout(Duration::from_secs(3), sending)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.id, offer.id);
+    assert!(
+        report
+            .files
+            .iter()
+            .all(|file| file.status == FileStatus::Received)
+    );
+    let before = serde_json::to_value(sender.reports().await).unwrap();
+    assert_eq!(before.as_array().unwrap().len(), 1);
+
+    // The same certificate knows both ids and attempts the reverse direction
+    // after the original transfer has moved out of the active maps.
+    let response = reverse
+        .post(url(&local, "prepare"))
+        .json(&attack)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(sender.pending_offers().await.is_empty());
+    assert_eq!(
+        serde_json::to_value(sender.reports().await).unwrap(),
+        before
+    );
+    assert!(sender.cancel(&offer.id).await.is_err());
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(event, LanEvent::OfferReceived { .. }));
+    }
+
+    // Reusing only a file id under a fresh transfer id remains legitimate.
+    let fresh_id = random_id().unwrap();
+    let body = Prepare {
+        id: fresh_id.clone(),
+        info: receiver.inner.info.clone(),
+        files: offer.files.clone(),
+    };
+    let incoming_http = reverse.clone();
+    let prepare_url = url(&local, "prepare");
+    let incoming = tokio::spawn(async move {
+        incoming_http
+            .post(prepare_url)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    });
+    let fresh = wait_offer(&sender).await;
+    assert_eq!(fresh.id, fresh_id);
+    sender
+        .respond(&fresh.id, vec![fresh.files[0].id.clone()])
+        .await
+        .unwrap();
+    let grant: Grant = json(incoming.await.unwrap().error_for_status().unwrap())
+        .await
+        .unwrap();
+    let response = reverse
+        .post(url(
+            &local,
+            &format!("upload/{}/{}", fresh.id, fresh.files[0].id),
+        ))
+        .bearer_auth(&grant.files[&fresh.files[0].id])
+        .body(bytes.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let after = sender.reports().await;
+    assert_eq!(after.len(), 2);
+    assert_eq!(serde_json::to_value(&after[0]).unwrap(), before[0]);
+    assert_eq!(after[1].id, fresh_id);
+    assert_eq!(after[1].files[0].id, report.files[0].id);
+    assert_eq!(tokio::fs::read(&source).await.unwrap(), bytes);
+    sender.shutdown().await;
+    receiver.shutdown().await;
+}
+
+#[tokio::test]
+async fn reverse_prepare_also_rejects_an_id_reserved_only_by_an_outgoing_report() {
+    let (_local_directory, local) = test_node("local", Duration::from_secs(3)).await;
+    let (_remote_directory, remote) = test_node("remote", Duration::from_secs(3)).await;
+    let id = random_id().unwrap();
+    let reservation = TransferReport {
+        id: id.clone(),
+        files: Vec::new(),
+    };
+    local
+        .inner
+        .transfers
+        .lock()
+        .await
+        .outgoing_reports
+        .insert(id.clone(), reservation.clone());
+    let mut events = local.subscribe();
+    let http = client(
+        &remote.inner,
+        &local.inner.info.fingerprint,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let response = http
+        .post(url(&local.local_device(), "prepare"))
+        .json(&Prepare {
+            id: id.clone(),
+            info: remote.inner.info.clone(),
+            files: vec![offered_file()],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let transfers = local.inner.transfers.lock().await;
+    assert!(transfers.pending.is_empty());
+    assert!(transfers.outgoing.is_empty());
+    assert_eq!(
+        serde_json::to_value(transfers.outgoing_reports.get(&id).unwrap()).unwrap(),
+        serde_json::to_value(&reservation).unwrap()
+    );
+    assert!(matches!(
+        events.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
+    drop(transfers);
+    local.shutdown().await;
+    remote.shutdown().await;
+}
