@@ -22,6 +22,12 @@ for (const [platform, filename] of Object.entries(artifacts)) {
   checksums.push({ file: filename, size: data.byteLength, sha256: createHash('sha256').update(data).digest('hex') });
   platforms[platform] = { url: `https://transfer.yxswy.com/desktop/downloads/${encodeURIComponent(basename(filename))}`, signature };
 }
+const diskImage = `quick-transfer_${version}_macos-aarch64.dmg`;
+const image = Bun.file(join(directory, diskImage));
+if (await image.exists()) {
+  const data = new Uint8Array(await image.arrayBuffer());
+  checksums.push({ file: diskImage, size: data.byteLength, sha256: createHash('sha256').update(data).digest('hex') });
+}
 if (!Object.keys(platforms).length) throw new Error('发布目录没有实际平台产物');
 const metadata = { version, notes: (await Bun.file(notesFile).text()).trim(), pub_date: new Date().toISOString(), platforms };
 await Bun.write(join(directory, 'latest.json'), JSON.stringify(metadata, null, 2) + '\n');
