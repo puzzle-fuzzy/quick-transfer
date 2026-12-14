@@ -56,7 +56,10 @@ try {
   } finally { Pop-Location }
 
   $bundleDirectory = Join-Path $env:CARGO_TARGET_DIR "$target\release\bundle\nsis"
-  $installers = @(Get-ChildItem -LiteralPath $bundleDirectory -Filter '*.exe' -File)
+  # A restored Rust cache can contain earlier NSIS versions. Preserve them, but
+  # verify and describe only the package built for the current configuration.
+  $installerName = $config.productName + '_' + $config.version + '_' + $Architecture.ToLowerInvariant() + '-setup.exe'
+  $installers = @(Get-ChildItem -LiteralPath $bundleDirectory -Filter '*.exe' -File | Where-Object { $_.Name -eq $installerName })
   if (-not $installers.Count) { throw 'No NSIS installer was produced.' }
   $artifacts = foreach ($installer in $installers) {
     $signature = "$($installer.FullName).sig"
