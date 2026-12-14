@@ -21,6 +21,14 @@ jobs:
       - uses: oven-sh/setup-bun@v2.2.0
         with:
           bun-version: 1.4.5
+      - name: Parse Windows build and installation scripts
+        run: |
+          foreach ($script in @('desktop/scripts/build-windows.ps1', 'desktop/scripts/test-windows-install.ps1', 'desktop/integration/windows/build.ps1')) {
+            $scriptTokens = $null
+            $scriptErrors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script).Path, [ref]$scriptTokens, [ref]$scriptErrors) | Out-Null
+            if ($scriptErrors.Count) { $scriptErrors | Format-List; throw "PowerShell syntax error: $script" }
+          }
       - name: Install Rust 1.100.0
         run: |
           rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy --target x86_64-pc-windows-msvc
@@ -42,7 +50,7 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: ./desktop/scripts/build-windows.ps1 -Architecture x64 -SkipInstall -RequireSigning
+        run: ./desktop/scripts/build-windows.ps1 -Architecture x64 -SkipInstall -RequireSigning -TestInstall
       - name: Save Rust build cache
         if: always() && steps.rust-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6.1.0
@@ -53,6 +61,14 @@ jobs:
             ~/.cargo/git/db
             desktop/src-tauri/target
           key: quick-transfer-windows-rust-1.100.0-${{ hashFiles('Cargo.lock', 'desktop/src-tauri/Cargo.lock') }}
+      - name: Upload installation verification
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: quick-transfer-windows-install-${{ github.sha }}
+          path: desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/install-verification.json
+          if-no-files-found: ignore
+          retention-days: 14
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: quick-transfer-windows-x64-${{ github.sha }}
@@ -60,6 +76,7 @@ jobs:
             desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
             desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.sig
             desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/build-manifest.json
+            desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/install-verification.json
             desktop/integration/windows/dist/x64/*.dll
           if-no-files-found: error
           retention-days: 14
