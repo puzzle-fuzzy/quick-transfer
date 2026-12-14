@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/transfer-core", "crates/server"]
+members = ["crates/transfer-core", "crates/server", "crates/transfer-lan"]
+exclude = ["desktop/src-tauri"]
 
 [workspace.package]
 version = "0.1.1"
