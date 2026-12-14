@@ -2,6 +2,7 @@ param(
   [ValidateSet('x64','ARM64')][string]$Architecture = 'x64',
   [switch]$SkipInstall,
   [switch]$RequireSigning,
+  [switch]$TestInstall,
   [string]$SignCertificateThumbprint = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -10,6 +11,8 @@ $repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $desktopRoot = Join-Path $repositoryRoot 'desktop'
 $manifest = Join-Path $desktopRoot 'src-tauri\Cargo.toml'
 $target = @{ x64 = 'x86_64-pc-windows-msvc'; ARM64 = 'aarch64-pc-windows-msvc' }[$Architecture]
+$previousInstallReport = Join-Path $desktopRoot "src-tauri\target\$target\release\bundle\nsis\install-verification.json"
+if (Test-Path -LiteralPath $previousInstallReport -PathType Leaf) { Remove-Item -LiteralPath $previousInstallReport -Force }
 $config = Get-Content -LiteralPath (Join-Path $desktopRoot 'src-tauri\tauri.conf.json') -Raw | ConvertFrom-Json
 if (-not $config.bundle.windows.nsis.installerHooks) { throw 'Wire the Explorer integration installerHooks in tauri.conf.json before packaging.' }
 if ($config.bundle.windows.nsis.installMode -ne 'currentUser') { throw 'The integration currently supports currentUser installers only.' }
@@ -57,5 +60,9 @@ try {
   if ($LASTEXITCODE) { throw 'Cannot determine source commit.' }
   [ordered]@{ schemaVersion = 1; version = $config.version; commit = $commit; target = $target; artifacts = @($artifacts) } |
     ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $bundleDirectory 'build-manifest.json') -Encoding utf8
+  if ($TestInstall) {
+    if ($installers.Count -ne 1) { throw 'Install smoke requires exactly one installer.' }
+    & (Join-Path $PSScriptRoot 'test-windows-install.ps1') -InstallerPath $installers[0].FullName -Architecture $Architecture -ReportPath (Join-Path $bundleDirectory 'install-verification.json')
+  }
   Write-Host "Windows installer and updater artifacts: $bundleDirectory"
 } finally { Pop-Location }

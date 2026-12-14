@@ -119,6 +119,8 @@ powershell -NoProfile -File desktop/scripts/build-windows.ps1 -Architecture x64 
 
 签名必需模式会确认NSIS的updater `.sig`存在，并生成只含版本、源码提交、目标、文件大小和SHA-256的`build-manifest.json`。可选Authenticode证书拇指纹只用于COM DLL签名；完整主程序/安装器的Authenticode仍由Tauri发布配置管理。updater签名不等于Windows发行者签名，也不代替旧版升新版实机安装验证。
 
-`desktop/scripts/PROD-WORKFLOW.example`是不可执行的示例文本，当前没有创建任何工作流。采用时：先保留/迁移已有prod工作流历史，只在prod放入`.github/workflows/desktop-windows.yml`；main不保留YAML。唯一入口固定`on: { push: { branches: [prod] } }`，无PR、main、标签、手动或定时入口。仓库须为`yxswy57/quick-transfer`，由用户配置`TAURI_SIGNING_PRIVATE_KEY`与`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`仓库secrets；示例仅构建并upload-artifact，不自动发布更新源或改生产。
+真实工作流仅在[prod的windows-desktop.yml](https://github.com/yxswy57/quick-transfer/blob/prod/.github/workflows/windows-desktop.yml)维护，main不保留工作流或其定义副本。唯一入口固定`on: { push: { branches: [prod] } }`，无PR、main、标签、手动或定时入口。仓库为`yxswy57/quick-transfer`，updater签名通过`TAURI_SIGNING_PRIVATE_KEY`与`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`仓库secrets提供；构建与artifact上传不等于发布更新源。
 
-示例使用官方[checkout](https://github.com/actions/checkout)、[setup-bun](https://github.com/oven-sh/setup-bun)及[upload-artifact](https://github.com/actions/upload-artifact)当前文档的主要版本；正式采用前可将动作固定到审查过的提交。Windows-latest的实际工具链/DLL/NSIS构建结果、签名产物与下载安装仍需由首次prod构建证明，本机未执行Windows构建，也未读取项目签名私钥。
+`-TestInstall`默认关闭，只由prod明确启用`test-windows-install.ps1`。该脚本仅接受GitHub托管Windows临时用户，先检查无本应用既有注册、进程、数据或同名快捷方式，验证清单摘要与公开key签名及绑定版本，再安装到独立`RUNNER_TEMP`目录。它核对HKCU verb/CLSID、版本化DLL、主程序PE及ProductVersion；仅处理自己零文件参数新启动、路径及启动时间都精确匹配的PID，运行自己的卸载器并验证注册及安装文件消失。测试新增AppData的有界清理单独记录，不算卸载器清理成果，不终止其他WebView进程。
+
+`install-verification.json`记录主窗句柄及交互session事实；无可验证原生窗口时明确为`process_only_native_UI_not_verified`，不能当GUI验收。该测试不代表Explorer真实选择，也不把同版本安装/卸载冒充旧版升新版。每次构建开始删除自己目标目录的旧报告，避免缓存复用。首次运行结果仍待实际CI证明；本机只验证已下载产物，未执行Windows安装，也未读取签名私钥。
