@@ -179,6 +179,8 @@ fn main() {
   $dll = Join-Path $installDirectory ('shell-integration\quick-transfer-shell-' + $config.version + '.dll')
   $expectedDll = Join-Path $repositoryRoot ('desktop\integration\windows\dist\' + $Architecture.ToLowerInvariant() + '\quick-transfer-shell.dll')
   if (-not (Test-Path -LiteralPath $mainExecutable -PathType Leaf) -or -not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw 'Installed executable or versioned shell DLL missing.' }
+  if (Test-Path -LiteralPath (Join-Path $installDirectory 'integration\macos')) { throw 'Windows installer must not contain macOS Finder resources.' }
+  $report.platformResources = [ordered]@{ macOsFinderResourcesAbsent = $true }
   $machine = Assert-PE $mainExecutable $false
   $dllMachine = Assert-PE $dll $true
   $expectedMachine = if ($Architecture -eq 'x64') { 0x8664 } else { 0xaa64 }

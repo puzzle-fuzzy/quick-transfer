@@ -56,9 +56,6 @@
         "displayLanguageSelector": false,
         "installerHooks": "../integration/windows/nsis-hooks.nsh"
       }
-    },
-    "resources": {
-      "../integration/macos/": "integration/macos/"
     }
   },
   "plugins": {
