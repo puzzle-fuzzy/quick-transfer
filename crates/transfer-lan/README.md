@@ -27,7 +27,7 @@ node.shutdown().await;
 # Ok(()) }
 ```
 
-For port conflicts the desktop may retry `start` with `config.bind` using port `0`; `local_device()` and UDP advertisements report the OS-assigned port. `DiscoveryConfig.interface` selects a multicast interface internally. This is not a user-facing API/port setting.
+For port conflicts the desktop may retry `start` with `config.bind` using port `0`; `local_device()` and UDP advertisements report the OS-assigned port. By default discovery joins and announces on every operational private/link-local IPv4 interface, instead of relying on the OS default multicast interface (which can be loopback or a virtual adapter). An explicit `DiscoveryConfig.interface` still selects one adapter for isolated tests. An unavailable adapter does not prevent joining healthy adapters. Interfaces are sampled at startup; restart the LAN service after changing adapters. This is not a user-facing API/port setting.
 
 ## Identity and acceptance
 

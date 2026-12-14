@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -104,6 +104,29 @@ impl DatagramIo for UdpSocket {
     }
 }
 
+pub(crate) struct DiscoverySocket {
+    receiver: UdpSocket,
+    senders: Vec<UdpSocket>,
+}
+
+impl DatagramIo for DiscoverySocket {
+    async fn send_to(&self, data: &[u8], target: SocketAddr) -> io::Result<usize> {
+        // A default multicast route can point at a virtual adapter. Announce on
+        // every joined LAN interface, even when another adapter has failed.
+        let mut failure = None;
+        for sender in &self.senders {
+            if let Err(error) = sender.send_to(data, target).await {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(data.len()), Err)
+    }
+
+    async fn recv_from(&self, data: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.receiver.recv_from(data).await
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ReceiveBackoff {
     delay: Duration,
@@ -133,6 +156,7 @@ impl ReceiveBackoff {
 pub struct DiscoveryConfig {
     pub group: Ipv4Addr,
     pub port: u16,
+    /// An explicit adapter, or 0.0.0.0 to use all operational LAN IPv4 adapters.
     pub interface: Ipv4Addr,
     pub interval: Duration,
     pub ttl: Duration,
@@ -238,7 +262,22 @@ pub(crate) struct Announcement {
     pub announce: bool,
 }
 
-pub(crate) fn socket(config: &DiscoveryConfig) -> Result<UdpSocket> {
+fn automatic_interfaces(
+    interfaces: impl IntoIterator<Item = if_addrs::Interface>,
+) -> Vec<Ipv4Addr> {
+    interfaces
+        .into_iter()
+        .filter(|interface| interface.is_oper_up())
+        .filter_map(|interface| match interface.ip() {
+            IpAddr::V4(ip) if local_address(IpAddr::V4(ip), false) => Some(ip),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+pub(crate) fn socket(config: &DiscoveryConfig) -> Result<DiscoverySocket> {
     if !config.group.is_multicast()
         || config.port == 0
         || config.interval < Duration::from_millis(100)
@@ -248,24 +287,151 @@ pub(crate) fn socket(config: &DiscoveryConfig) -> Result<UdpSocket> {
     {
         return Err(Error::Invalid("invalid multicast configuration".into()));
     }
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    socket.set_reuse_address(true)?;
+    let interfaces = if config.interface.is_unspecified() {
+        automatic_interfaces(if_addrs::get_if_addrs()?)
+    } else {
+        vec![config.interface]
+    };
+    socket_on_interfaces(config, &interfaces)
+}
+
+fn socket_on_interfaces(
+    config: &DiscoveryConfig,
+    interfaces: &[Ipv4Addr],
+) -> Result<DiscoverySocket> {
+    let receiver = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    receiver.set_reuse_address(true)?;
     #[cfg(unix)]
-    socket.set_reuse_port(true)?;
-    socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, config.port)).into())?;
-    socket.join_multicast_v4(&config.group, &config.interface)?;
-    if !config.interface.is_unspecified() {
-        socket.set_multicast_if_v4(&config.interface)?;
+    receiver.set_reuse_port(true)?;
+    receiver.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, config.port)).into())?;
+    let mut senders = Vec::new();
+    let mut failure = io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        "no active LAN IPv4 interface",
+    );
+    for interface in interfaces {
+        let sender = (|| -> io::Result<UdpSocket> {
+            let sender = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+            sender.bind(&SocketAddr::from((*interface, 0)).into())?;
+            sender.set_multicast_if_v4(interface)?;
+            sender.set_multicast_ttl_v4(1)?;
+            sender.set_multicast_loop_v4(true)?;
+            sender.set_nonblocking(true)?;
+            let sender = UdpSocket::from_std(sender.into())?;
+            receiver.join_multicast_v4(&config.group, interface)?;
+            Ok(sender)
+        })();
+        match sender {
+            Ok(sender) => senders.push(sender),
+            // One unusable adapter must not prevent discovery on healthy ones.
+            Err(error) => failure = error,
+        }
     }
-    socket.set_multicast_ttl_v4(1)?;
-    socket.set_multicast_loop_v4(true)?;
-    socket.set_nonblocking(true)?;
-    Ok(UdpSocket::from_std(socket.into())?)
+    if senders.is_empty() {
+        return Err(failure.into());
+    }
+    receiver.set_nonblocking(true)?;
+    Ok(DiscoverySocket {
+        receiver: UdpSocket::from_std(receiver.into())?,
+        senders,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn interface(ip: &str, up: bool) -> if_addrs::Interface {
+        if_addrs::Interface {
+            name: "test adapter".into(),
+            addr: if_addrs::IfAddr::V4(if_addrs::Ifv4Addr {
+                ip: ip.parse().unwrap(),
+                netmask: Ipv4Addr::new(255, 255, 255, 0),
+                prefixlen: 24,
+                broadcast: None,
+            }),
+            index: None,
+            oper_status: if up {
+                if_addrs::IfOperStatus::Up
+            } else {
+                if_addrs::IfOperStatus::Down
+            },
+            is_p2p: false,
+            mac_addr: None,
+            #[cfg(windows)]
+            adapter_name: "test adapter".into(),
+        }
+    }
+
+    #[test]
+    fn automatic_discovery_joins_all_live_lan_interfaces_once() {
+        let interfaces = automatic_interfaces([
+            interface("127.0.0.1", true),
+            interface("192.168.10.2", true),
+            interface("172.20.0.1", true),
+            interface("192.168.10.2", true),
+            interface("10.0.0.2", false),
+            interface("169.254.10.2", false),
+            interface("8.8.8.8", true),
+        ]);
+        assert_eq!(
+            interfaces,
+            [Ipv4Addr::new(172, 20, 0, 1), Ipv4Addr::new(192, 168, 10, 2)]
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_interface_sends_and_receives_real_multicast() {
+        let free = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let config = DiscoveryConfig {
+            interface: Ipv4Addr::LOCALHOST,
+            port,
+            ..Default::default()
+        };
+        let socket = socket(&config).unwrap();
+        let target = SocketAddr::from((config.group, config.port));
+        socket
+            .send_to(b"interface regression", target)
+            .await
+            .unwrap();
+        let mut data = [0; 64];
+        let (length, source) =
+            tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut data))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&data[..length], b"interface regression");
+        assert_eq!(source.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+
+    #[tokio::test]
+    async fn unavailable_adapter_does_not_prevent_a_healthy_multicast_join() {
+        let config = DiscoveryConfig::default();
+        let free = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let config = DiscoveryConfig { port, ..config };
+        let socket =
+            socket_on_interfaces(&config, &[Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::LOCALHOST])
+                .unwrap();
+        socket
+            .send_to(
+                b"healthy adapter",
+                SocketAddr::from((config.group, config.port)),
+            )
+            .await
+            .unwrap();
+        let mut data = [0; 64];
+        let (length, source) =
+            tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut data))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&data[..length], b"healthy adapter");
+        assert_eq!(source.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
 
     #[test]
     fn io_issues_deduplicate_codes_and_never_include_raw_error_text() {

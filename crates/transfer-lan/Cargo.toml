@@ -24,6 +24,7 @@ rustls = { version = "=0.23.49", default-features = false, features = ["ring", "
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "ring"] }
 socket2 = { version = "=0.6.7", features = ["all"] }
+if-addrs = "=0.16.0"
 tempfile = "=3.27.0"
 tokio-util = { version = "=0.7.20", features = ["io", "rt"] }
 libc = "0.2"
