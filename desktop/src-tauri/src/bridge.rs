@@ -729,6 +729,9 @@ pub async fn send_to_device(
         }
         jobs.insert(job.clone(), token.clone());
     }
+    // A newly accepted send supersedes the previous attempt's transient notice.
+    // File outcomes and discovery failures remain available in their own views.
+    state.model.lock().expect("desktop model").error = None;
     state.changed(&app);
     let state = state.inner().clone();
     tauri::async_runtime::spawn(async move {
