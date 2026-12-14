@@ -37,7 +37,7 @@ quick-transfer_VERSION_windows-x64-setup.exe.sig
 
 ## Windows与生产分支
 
-`main`不含workflow YAML。仅`prod`的`.github/workflows/windows-desktop.yml`由push prod触发，执行COM DLL、桌面测试/严格Clippy、真实NSIS及升级签名，上传平台产物和SHA清单；它不自动部署网页或更新源。主分支保留可执行的本地构建脚本及`PROD-WORKFLOW.example`参考。将main正常合入prod时保留生产工作流，不强制重置、不将workflow合回main。
+`main`不含workflow YAML。仅`prod`的`.github/workflows/windows-desktop.yml`由push prod触发，执行COM DLL、桌面测试/严格Clippy、真实NSIS及升级签名，上传平台产物和SHA清单；它不自动部署网页或更新源。主分支只保留可执行的本地构建脚本，工作流定义统一查看[prod中的真实文件](https://github.com/yxswy57/quick-transfer/blob/prod/.github/workflows/windows-desktop.yml)。将main正常合入prod时保留生产工作流，不强制重置、不将workflow合回main。
 
 CI编译与安装包生成不能代替Windows Explorer单选/多选、真实系统接收、卸载和旧版升新版验收。Windows11入口当前位于传统菜单的“显示更多选项”，不是现代顶层右键菜单。
 
