@@ -63,6 +63,74 @@ function Any-OwnRegistration {
   }
   return $false
 }
+function Own-CleanupDiagnostics {
+  $registrations = @()
+  foreach ($hive in @([Microsoft.Win32.RegistryHive]::CurrentUser, [Microsoft.Win32.RegistryHive]::LocalMachine)) {
+    foreach ($view in @([Microsoft.Win32.RegistryView]::Registry32, [Microsoft.Win32.RegistryView]::Registry64)) {
+      $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hive, $view)
+      try {
+        foreach ($entry in @(@{ name = 'clsid'; path = $classPath }, @{ name = 'verb'; path = $verbPath }, @{ name = 'uninstall'; path = $uninstallPath })) {
+          $key = $base.OpenSubKey($entry.path)
+          if ($null -ne $key) {
+            try { $registrations += [ordered]@{ hive = $hive.ToString(); view = $view.ToString(); kind = $entry.name; ownAppPath = $key.GetValue('AppPath') -eq $mainExecutable; ownInstallLocation = ([string]$key.GetValue('InstallLocation')).Trim('"') -eq $installDirectory; displayVersion = [string]$key.GetValue('DisplayVersion') } } finally { $key.Dispose() }
+          }
+        }
+      } finally { $base.Dispose() }
+    }
+  }
+  $leftovers = @()
+  if (Test-Path -LiteralPath $installDirectory) {
+    $leftovers = @(Get-ChildItem -LiteralPath $installDirectory -Recurse -Force | ForEach-Object {
+      [ordered]@{ relativePath = [IO.Path]::GetRelativePath($installDirectory, $_.FullName); directory = $_.PSIsContainer; bytes = $(if ($_.PSIsContainer) { $null } else { $_.Length }); attributes = $_.Attributes.ToString() }
+    })
+  }
+  $moduleOwners = @()
+  $unreadableModuleProcesses = 0
+  foreach ($process in @(Get-Process -Name 'explorer','msedgewebview2','quick-transfer-desktop' -ErrorAction SilentlyContinue)) {
+    try {
+      foreach ($module in $process.Modules) {
+        if ($module.FileName.StartsWith($installDirectory + '\', [StringComparison]::OrdinalIgnoreCase)) {
+          $moduleOwners += [ordered]@{ process = $process.ProcessName; id = $process.Id; relativeModule = [IO.Path]::GetRelativePath($installDirectory, $module.FileName) }
+        }
+      }
+    } catch { $unreadableModuleProcesses += 1 }
+  }
+  $ownProcessMetadata = @()
+  $processMetadataUnavailable = $false
+  try {
+    $ownedIds = [Collections.Generic.HashSet[int]]::new()
+    if ($null -ne $oldProcess) { [void]$ownedIds.Add($oldProcess.Id) }
+    if ($null -ne $report.ui -and $report.ui.newPid) { [void]$ownedIds.Add([int]$report.ui.newPid) }
+    $candidates = @(Get-CimInstance Win32_Process -Filter "Name = 'msedgewebview2.exe' OR Name = 'quick-transfer-desktop.exe'")
+    for ($depth = 0; $depth -lt 16; $depth++) {
+      $changed = $false
+      foreach ($candidate in $candidates) {
+        if ($ownedIds.Contains([int]$candidate.ParentProcessId) -and $ownedIds.Add([int]$candidate.ProcessId)) { $changed = $true }
+      }
+      if (-not $changed) { break }
+    }
+    foreach ($candidate in $candidates) {
+      if ($ownedIds.Contains([int]$candidate.ProcessId)) {
+        $ownProcessMetadata += [ordered]@{ id = $candidate.ProcessId; parentId = $candidate.ParentProcessId; name = $candidate.Name; executable = $candidate.ExecutablePath; workingDirectory = $null; workingDirectoryEvidence = 'Not exposed by supported Win32_Process metadata; StartInfo is not treated as the actual current directory.' }
+      }
+    }
+  } catch { $processMetadataUnavailable = $true }
+  $pendingOwnDeletes = @()
+  $system = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+  try {
+    $session = $system.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager')
+    if ($null -ne $session) {
+      try {
+        foreach ($path in @($session.GetValue('PendingFileRenameOperations'))) {
+          $path = [string]$path
+          if ($path.StartsWith('\??\', [StringComparison]::Ordinal)) { $path = $path.Substring(4) }
+          if ($path.StartsWith($installDirectory + '\', [StringComparison]::OrdinalIgnoreCase)) { $pendingOwnDeletes += [IO.Path]::GetRelativePath($installDirectory, $path) }
+        }
+      } finally { $session.Dispose() }
+    }
+  } finally { $system.Dispose() }
+  return [ordered]@{ remainingRegistrations = $registrations; installDirectoryExists = (Test-Path -LiteralPath $installDirectory); relativeLeftovers = $leftovers; processesWithOwnedModules = $moduleOwners; moduleReadUnavailableCount = $unreadableModuleProcesses; ownProcessAndWebViewDescendants = $ownProcessMetadata; processMetadataUnavailable = $processMetadataUnavailable; oldConfiguredStartDirectory = $installDirectory; ownedPendingRebootDeletes = $pendingOwnDeletes; sharedProcessesTerminated = $false }
+}
 function Start-OwnTool([string]$File, [string[]]$Arguments, [string]$WorkingDirectory, [bool]$StripSigningEnvironment = $true) {
   $info = [Diagnostics.ProcessStartInfo]::new()
   $info.FileName = $File
@@ -365,7 +433,10 @@ finally {
           if (-not $keys -and -not $files) { break }
           Start-Sleep -Milliseconds 200
         } while ([DateTime]::UtcNow -lt $end)
-        if ($keys -or $files) { throw 'Own uninstaller left registration or installed files.' }
+        if ($keys -or $files) {
+          try { $report.cleanupDiagnostics = Own-CleanupDiagnostics } catch { $report.cleanupDiagnostics = [ordered]@{ collectionFailed = $true; error = $_.Exception.Message } }
+          throw 'Own uninstaller left registration or installed files.'
+        }
         $report.cleanup = [ordered]@{ ownProcessesStopped = $true; ownUninstallerSucceeded = $true; shellAndUninstallRegistrationAbsent = $true; installedFilesAbsent = $true }
       }
       foreach ($path in $dataPaths) { Remove-OwnData $path }
