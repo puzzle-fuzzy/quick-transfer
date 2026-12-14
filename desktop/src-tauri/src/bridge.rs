@@ -840,10 +840,25 @@ pub fn show_received_file(state: State<'_, Arc<DesktopState>>, id: String) -> Re
         .find(|file| file.id == id && file.saved)
         .and_then(|file| file.path.clone())
         .ok_or("此文件未保留接收副本。")?;
-    if !path.starts_with(&model.receive_dir) || !path.is_file() {
+    let path = received_file_path(&model.receive_dir, &path)?;
+    drop(model);
+    crate::reveal::open(path, true)
+}
+
+fn received_file_path(
+    receive_dir: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<PathBuf, String> {
+    // The LAN core returns canonical paths (\\?\ on Windows), while the OS
+    // download directory uses an ordinary drive path. Compare the same form,
+    // and resolve the file too so an escaped symlink cannot pass containment.
+    let receive_dir =
+        std::fs::canonicalize(receive_dir).map_err(|_| "文件已被移动或删除。".to_owned())?;
+    let path = std::fs::canonicalize(path).map_err(|_| "文件已被移动或删除。".to_owned())?;
+    if !path.starts_with(&receive_dir) || !path.is_file() {
         return Err("文件已被移动或删除。".into());
     }
-    crate::reveal::open(path, true)
+    Ok(path)
 }
 #[tauri::command]
 pub fn open_receive_folder(state: State<'_, Arc<DesktopState>>) -> Result<(), String> {
@@ -897,6 +912,29 @@ pub async fn install_desktop_update(
 mod tests {
     use super::*;
     use quick_transfer_lan::{OfferedFile, TransferReport};
+
+    #[test]
+    fn received_file_reveal_accepts_canonical_paths_and_rejects_outside_or_missing_files() {
+        let base =
+            std::env::temp_dir().join(format!("quick-transfer-reveal-{}", random_id().unwrap()));
+        let receive_dir = base.join("received");
+        std::fs::create_dir_all(&receive_dir).unwrap();
+        let file = receive_dir.join("中文 文件.txt");
+        let outside = base.join("outside.txt");
+        std::fs::write(&file, b"saved fixture").unwrap();
+        std::fs::write(&outside, b"outside fixture").unwrap();
+        let canonical_file = std::fs::canonicalize(&file).unwrap();
+        let result = received_file_path(&receive_dir, &canonical_file);
+        let outside_result = received_file_path(&receive_dir, &outside);
+        let missing_result = received_file_path(&receive_dir, &receive_dir.join("missing.txt"));
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_file(&outside).unwrap();
+        std::fs::remove_dir(&receive_dir).unwrap();
+        std::fs::remove_dir(&base).unwrap();
+        assert_eq!(result.unwrap(), canonical_file);
+        assert!(outside_result.is_err());
+        assert!(missing_result.is_err());
+    }
 
     fn offer() -> IncomingOffer {
         IncomingOffer {
