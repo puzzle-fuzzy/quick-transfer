@@ -79,3 +79,5 @@ bun web/e2e/production-smoke.ts
 已为本项目HTTPS vhost增加`/desktop/`只读静态目录`/opt/quick-transfer/desktop/`，保留原网页及WebSocket代理；变更前备份为`/opt/quick-transfer/nginx-before-desktop-20261214T030738Z.conf`，nginx -t及reload通过，网页health仍ok、Rust服务保持active。网页生产版本仍为0.1.1/53780fceae5d，未因桌面发布重启或替换。
 
 Mac arm64 0.2.1测试App、DMG和受版本绑定的Minisign升级包已实际生成并提供到正式域名；从本机已安装0.2.0一键升级0.2.1通过。该包无Developer ID/公证，不等于正式系统签名；自动发现和各平台真实设备结果见[桌面验证](desktop-verification.md)，构建与发布见[桌面发布](desktop-release.md)。
+
+桌面候选现已更新到0.2.3：Mac及Windows两平台的首装文件/升级签名与metadata均已核对并提供到正式HTTPS域名。Mac正常授权后原生双向收发、0.2.0→0.2.3真实分次升级通过；Windows CI4隔离安装/原生主窗/卸载通过。上传遵循先包摘要校验、再原子替换metadata，未覆盖已公开版本包。生产网页仍为0.1.1；详细平台与首装/升级/系统签名界限见`desktop-verification.md`。
