@@ -21,13 +21,18 @@ jobs:
         with:
           bun-version: 1.4.5
       - name: Parse Windows build and native verification scripts
+        id: metadata
         run: |
-          foreach ($script in @('desktop/scripts/build-windows.ps1', 'desktop/scripts/test-windows-install.ps1', 'desktop/scripts/test-windows-shell.ps1', 'desktop/scripts/test-windows-update.ps1', 'desktop/integration/windows/build.ps1')) {
+          foreach ($script in @('desktop/scripts/build-windows.ps1', 'desktop/scripts/test-windows-install.ps1', 'desktop/scripts/test-windows-shell.ps1', 'desktop/scripts/test-windows-update.ps1', 'desktop/integration/windows/build.ps1', 'desktop/integration/windows/test-classifier.ps1')) {
             $scriptTokens = $null
             $scriptErrors = $null
             [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script).Path, [ref]$scriptTokens, [ref]$scriptErrors) | Out-Null
             if ($scriptErrors.Count) { $scriptErrors | Format-List; throw "PowerShell syntax error: $script" }
           }
+          $config = Get-Content -LiteralPath 'desktop/src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json
+          $version = [string]$config.version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected the numeric desktop release version.' }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
       - name: Install Rust 1.100.0
         run: |
           rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy --target x86_64-pc-windows-msvc
@@ -68,6 +73,14 @@ jobs:
           path: desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/install-verification.json
           if-no-files-found: ignore
           retention-days: 14
+      - name: Upload shell selection classification
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: quick-transfer-windows-classifier-${{ github.sha }}
+          path: desktop/integration/windows/dist/x64/selection-verification.json
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Upload Explorer verification
         if: always()
         uses: actions/upload-artifact@v7.0.2
@@ -91,12 +104,13 @@ jobs:
         with:
           name: quick-transfer-windows-x64-${{ github.sha }}
           path: |
-            desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
-            desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.sig
+            desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/快传_${{ steps.metadata.outputs.version }}_x64-setup.exe
+            desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/快传_${{ steps.metadata.outputs.version }}_x64-setup.exe.sig
             desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/build-manifest.json
             desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/install-verification.json
             desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/shell-verification.json
             desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/update-verification.json
             desktop/integration/windows/dist/x64/*.dll
+            desktop/integration/windows/dist/x64/selection-verification.json
           if-no-files-found: error
           retention-days: 14
