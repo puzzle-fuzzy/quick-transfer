@@ -1,0 +1,56 @@
+param(
+  [ValidateSet('x64','ARM64')][string]$Architecture = 'x64',
+  [switch]$SkipInstall,
+  [switch]$RequireSigning,
+  [string]$SignCertificateThumbprint = ''
+)
+$ErrorActionPreference = 'Stop'
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'Run this build on Windows with Visual Studio C++ and Windows SDK installed.' }
+$repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+$desktopRoot = Join-Path $repositoryRoot 'desktop'
+$manifest = Join-Path $desktopRoot 'src-tauri\Cargo.toml'
+$target = @{ x64 = 'x86_64-pc-windows-msvc'; ARM64 = 'aarch64-pc-windows-msvc' }[$Architecture]
+$config = Get-Content -LiteralPath (Join-Path $desktopRoot 'src-tauri\tauri.conf.json') -Raw | ConvertFrom-Json
+if (-not $config.bundle.windows.nsis.installerHooks) { throw 'Wire the Explorer integration installerHooks in tauri.conf.json before packaging.' }
+if ($config.bundle.windows.nsis.installMode -ne 'currentUser') { throw 'The integration currently supports currentUser installers only.' }
+if ($RequireSigning -and -not (Test-Path Env:TAURI_SIGNING_PRIVATE_KEY)) { throw 'Provide the updater signing key through the process environment. The script never prints it.' }
+$env:CARGO_TARGET_DIR = Join-Path $desktopRoot 'src-tauri\target'
+
+Push-Location $repositoryRoot
+try {
+  if ((& bun --version).Trim() -ne '1.4.5') { throw 'This project requires Bun 1.4.5.' }
+  if (-not $SkipInstall) {
+    & bun install --frozen-lockfile
+    if ($LASTEXITCODE) { throw 'Bun dependency installation failed.' }
+  }
+  & rustup target add --toolchain 1.100.0 $target
+  if ($LASTEXITCODE) { throw 'Rust 1.100.0 target setup failed.' }
+  & (Join-Path $desktopRoot 'integration\windows\build.ps1') -Architecture $Architecture -SignCertificateThumbprint $SignCertificateThumbprint
+  & cargo +1.100.0 fmt --manifest-path $manifest --all -- --check
+  if ($LASTEXITCODE) { throw 'Desktop Rust formatting check failed.' }
+  & cargo +1.100.0 test --locked --manifest-path $manifest --target $target
+  if ($LASTEXITCODE) { throw 'Desktop Rust tests failed.' }
+  & cargo +1.100.0 clippy --locked --manifest-path $manifest --target $target --all-targets -- -D warnings
+  if ($LASTEXITCODE) { throw 'Desktop Rust Clippy check failed.' }
+
+  Push-Location $desktopRoot
+  try {
+    # Invoke the locked local Tauri CLI, not an unpinned package fetched by bunx.
+    & bun (Join-Path $repositoryRoot 'node_modules\@tauri-apps\cli\tauri.js') build --ci --target $target --bundles nsis
+    if ($LASTEXITCODE) { throw 'Tauri NSIS build failed.' }
+  } finally { Pop-Location }
+
+  $bundleDirectory = Join-Path $env:CARGO_TARGET_DIR "$target\release\bundle\nsis"
+  $installers = @(Get-ChildItem -LiteralPath $bundleDirectory -Filter '*.exe' -File)
+  if (-not $installers.Count) { throw 'No NSIS installer was produced.' }
+  $artifacts = foreach ($installer in $installers) {
+    $signature = "$($installer.FullName).sig"
+    if ($RequireSigning -and -not (Test-Path -LiteralPath $signature -PathType Leaf)) { throw 'Missing updater signature for NSIS installer.' }
+    [ordered]@{ file = $installer.Name; bytes = $installer.Length; sha256 = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant(); signature = $(if (Test-Path -LiteralPath $signature) { [IO.Path]::GetFileName($signature) } else { $null }) }
+  }
+  $commit = (& git rev-parse HEAD).Trim()
+  if ($LASTEXITCODE) { throw 'Cannot determine source commit.' }
+  [ordered]@{ schemaVersion = 1; version = $config.version; commit = $commit; target = $target; artifacts = @($artifacts) } |
+    ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $bundleDirectory 'build-manifest.json') -Encoding utf8
+  Write-Host "Windows installer and updater artifacts: $bundleDirectory"
+} finally { Pop-Location }

@@ -1,0 +1,4 @@
+LIBRARY "quick-transfer-shell"
+EXPORTS
+  DllCanUnloadNow PRIVATE
+  DllGetClassObject PRIVATE

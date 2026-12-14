@@ -5,6 +5,9 @@
 /.codegraph/
 /.artifacts/
 /work/
+/.local/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
 .env
 .env.*
 !.env.example
