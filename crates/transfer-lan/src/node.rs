@@ -31,9 +31,9 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::{io::ReaderStream, sync::CancellationToken};
 
 use crate::{
-    Device, DeviceRegistry, Direction, DiscoveryConfig, Error, FileOutcome, FileStatus, Identity,
-    IncomingOffer, LanEvent, MAX_FILE_SIZE, MAX_FILES, OfferedFile, PlannedFile, Result,
-    TransferReport,
+    Device, DeviceRegistry, Direction, DiscoveryConfig, DiscoveryIssue, Error, FileOutcome,
+    FileStatus, Identity, IncomingOffer, LanEvent, MAX_FILE_SIZE, MAX_FILES, OfferedFile,
+    PlannedFile, Result, TransferReport,
     discovery::{self, Announcement, local_address, validate_info},
     types::{
         API, Grant, Info, PROTOCOL, Prepare, UploadReceipt, hex, random_id, valid_id, valid_name,
@@ -163,6 +163,7 @@ struct Inner {
     identity: Identity,
     info: Info,
     registry: Mutex<DeviceRegistry>,
+    discovery_issues: Mutex<discovery::Issues>,
     transfers: Mutex<Transfers>,
     events: broadcast::Sender<LanEvent>,
     shutdown: CancellationToken,
@@ -224,6 +225,7 @@ impl LanNode {
         let (events, _) = broadcast::channel(256);
         let inner = Arc::new(Inner {
             registry: Mutex::new(DeviceRegistry::new(info.fingerprint.clone(), ttl)),
+            discovery_issues: Mutex::new(discovery::Issues::default()),
             config,
             identity,
             info,
@@ -314,6 +316,12 @@ impl LanNode {
 
     pub fn subscribe(&self) -> broadcast::Receiver<LanEvent> {
         self.inner.events.subscribe()
+    }
+
+    /// Current local UDP errors, including failures before a listener subscribed.
+    /// An empty snapshot means no observed I/O failure, not confirmed reachability.
+    pub async fn discovery_issues(&self) -> Vec<DiscoveryIssue> {
+        self.inner.discovery_issues.lock().await.snapshot()
     }
 
     pub async fn devices(&self) -> Vec<Device> {
@@ -640,21 +648,56 @@ async fn json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
     serde_json::from_slice(&body).map_err(|_| Error::Invalid("invalid control response".into()))
 }
 
-async fn discover(state: Arc<Inner>, socket: tokio::net::UdpSocket, config: DiscoveryConfig) {
+async fn discovery_io_result<T>(
+    state: &Inner,
+    stage: discovery::IoStage,
+    result: &std::io::Result<T>,
+) {
+    let mut issues = state.discovery_issues.lock().await;
+    if let Some(issues) = issues.update(stage, result.as_ref().err()) {
+        // Publish under the state lock so event order matches snapshot order.
+        emit(state, LanEvent::DiscoveryChanged { issues });
+    }
+}
+
+async fn discover(state: Arc<Inner>, socket: impl discovery::DatagramIo, config: DiscoveryConfig) {
     let mut interval = tokio::time::interval(config.interval);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let registrations = Arc::new(Semaphore::new(4));
     let mut data = [0_u8; 2049];
     let mut running = tokio::task::JoinSet::new();
     let mut attempted = BTreeMap::<IpAddr, Instant>::new();
+    let mut receive_backoff = discovery::ReceiveBackoff::default();
     loop {
         tokio::select! {
             _ = state.shutdown.cancelled() => break,
             _ = running.join_next(), if !running.is_empty() => {},
             _ = interval.tick() => {
-                if let Ok(data) = serde_json::to_vec(&Announcement { info: state.info.clone(), announce: true }) { let _ = socket.send_to(&data, (config.group, config.port)).await; }
+                if let Ok(data) = serde_json::to_vec(&Announcement { info: state.info.clone(), announce: true }) {
+                    let sent = tokio::select! {
+                        _ = state.shutdown.cancelled() => break,
+                        sent = socket.send_to(&data, SocketAddr::from((config.group, config.port))) => sent,
+                    };
+                    discovery_io_result(&state, discovery::IoStage::Send, &sent).await;
+                }
             }
-            received = socket.recv_from(&mut data) => {
-                let Ok((size, source)) = received else { continue; };
+            received = async {
+                receive_backoff.ready().await;
+                socket.recv_from(&mut data).await
+            } => {
+                discovery_io_result(&state, discovery::IoStage::Receive, &received).await;
+                let (size, source) = match received {
+                    Ok(received) => {
+                        receive_backoff.recovered();
+                        received
+                    }
+                    Err(_) => {
+                        // Delay only the receive branch; announcements, workers
+                        // and shutdown stay live while a persistent error backs off.
+                        receive_backoff.failed();
+                        continue;
+                    }
+                };
                 if size > 2048 || !local_address(source.ip(), state.config.allow_loopback) { continue; }
                 let Ok(message) = serde_json::from_slice::<Announcement>(&data[..size]) else { continue; };
                 if validate_info(&message.info).is_err() || message.info.fingerprint == state.info.fingerprint { continue; }
