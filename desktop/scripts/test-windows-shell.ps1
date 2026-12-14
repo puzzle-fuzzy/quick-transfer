@@ -81,12 +81,19 @@ public static class ShellSmokeNative {
   [DllImport("user32.dll", SetLastError=true)] public static extern bool PostMessage(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
   [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT point);
+  [DllImport("user32.dll", SetLastError=true)] static extern bool GetMenuBarInfo(IntPtr window, int objectId, int item, ref MENUBARINFO info);
+  [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr menu);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)] static extern bool GetMenuItemInfoW(IntPtr menu, uint item, bool byPosition, ref MENUITEMINFO info);
+  [DllImport("user32.dll", SetLastError=true)] static extern bool GetMenuItemRect(IntPtr window, IntPtr menu, uint item, out RECT rect);
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback, IntPtr argument);
   [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GUIINFO info);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window, System.Text.StringBuilder name, int count);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int length);
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int left, top, right, bottom; }
   [StructLayout(LayoutKind.Sequential)] public struct POINT { public int x, y; }
+  [StructLayout(LayoutKind.Sequential)] struct MENUBARINFO { public uint size; public RECT rect; public IntPtr menu, submenu; public uint flags; }
+  [StructLayout(LayoutKind.Sequential)] struct MENUITEMINFO { public uint size, mask, type, state, id; public IntPtr submenu, checkedBitmap, uncheckedBitmap; public UIntPtr data; public IntPtr text; public uint textLength; public IntPtr bitmap; }
+  public class PopupItem { public long menu; public uint index, state, type; public string text; public bool rectangleAvailable; public RECT rect; }
   [StructLayout(LayoutKind.Sequential)] struct GUIINFO { public uint size, flags; public IntPtr active, focus, capture, menuOwner, moveSize, caret; public RECT rect; }
   [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int x, y; public uint data, flags, time; public UIntPtr extra; }
   [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort key, scan; public uint flags, time; public UIntPtr extra; }
@@ -138,6 +145,50 @@ public static class ShellSmokeNative {
       if (menuOwner != IntPtr.Zero && Under(menuOwner, owner)) PostMessage(menuOwner, 0x001F, IntPtr.Zero, IntPtr.Zero);
     }
     PostMessage(owner, 0x001F, IntPtr.Zero, IntPtr.Zero);
+  }
+  // Only read the HMENU attached to this actual, already-visible classic popup.
+  // OBJID_CLIENT is the documented popup-menu object for GetMenuBarInfo.
+  public static PopupItem[] PopupItems(IntPtr window) {
+    var result = new List<PopupItem>();
+    if (!IsWindowVisible(window) || WindowClass(window) != "#32768") return result.ToArray();
+    MENUBARINFO bar = new MENUBARINFO(); bar.size = (uint)Marshal.SizeOf(typeof(MENUBARINFO));
+    if (!GetMenuBarInfo(window, -4, 0, ref bar) || bar.menu == IntPtr.Zero) return result.ToArray();
+    int count = GetMenuItemCount(bar.menu);
+    if (count < 0 || count > 128) return result.ToArray();
+    for (uint i = 0; i < count; i++) {
+      MENUITEMINFO info = new MENUITEMINFO(); info.size = (uint)Marshal.SizeOf(typeof(MENUITEMINFO)); info.mask = 0x141;
+      if (!GetMenuItemInfoW(bar.menu, i, true, ref info) || info.textLength > 512) continue;
+      string text = String.Empty;
+      if (info.textLength != 0) {
+        IntPtr buffer = Marshal.AllocHGlobal(checked(((int)info.textLength + 1) * 2));
+        try {
+          info.text = buffer; info.textLength++;
+          if (GetMenuItemInfoW(bar.menu, i, true, ref info)) text = Marshal.PtrToStringUni(buffer, (int)info.textLength);
+        } finally { Marshal.FreeHGlobal(buffer); }
+      }
+      RECT rect;
+      bool rectangleAvailable = GetMenuItemRect(IntPtr.Zero, bar.menu, i, out rect);
+      result.Add(new PopupItem { menu = bar.menu.ToInt64(), index = i, state = info.state, type = info.type, text = text, rectangleAvailable = rectangleAvailable, rect = rect });
+    }
+    return result.ToArray();
+  }
+  static string MenuText(string text) { return (text ?? String.Empty).Replace("&", String.Empty).Split('\t')[0].Trim(); }
+  public static bool ClickPopupItem(IntPtr owner, IntPtr window, long menu, uint index, string expectedText, bool newlyVisible) {
+    if (!OwnMenu(window, owner, newlyVisible) || !IsWindowVisible(window) || WindowClass(window) != "#32768") return false;
+    PopupItem chosen = null;
+    foreach (PopupItem item in PopupItems(window)) { if (item.menu == menu && item.index == index && MenuText(item.text) == expectedText) chosen = item; }
+    if (chosen == null || !chosen.rectangleAvailable || (chosen.state & 3) != 0 || (chosen.type & 0x800) != 0) return false;
+    RECT rect = chosen.rect;
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return false;
+    POINT point = new POINT(); point.x = rect.left + (rect.right - rect.left) / 2; point.y = rect.top + (rect.bottom - rect.top) / 2;
+    if (!Under(GetForegroundWindow(), owner) && !Under(GetForegroundWindow(), window)) return false;
+    if (!Under(WindowFromPoint(point), window) || !SetCursorPos(point.x, point.y)) return false;
+    if (!OwnMenu(window, owner, newlyVisible) || !Under(WindowFromPoint(point), window)) return false;
+    if (!Under(GetForegroundWindow(), owner) && !Under(GetForegroundWindow(), window)) return false;
+    INPUT[] input = new INPUT[2];
+    input[0].type = 0; input[0].value.mouse.flags = 0x0002;
+    input[1].type = 0; input[1].value.mouse.flags = 0x0004;
+    return SendInput(2, input, Marshal.SizeOf(typeof(INPUT))) == 2;
   }
 }
 "@
@@ -266,6 +317,12 @@ function Record-MenuDiagnostic([IntPtr]$Owner, [long[]]$Before, [string]$Round, 
       if ($diagnostic.newOwnProcessWindows.Count -ge 24) { break }
       $info = Native-WindowInfo $handle
       $info.provenOwnedMenu = [ShellSmokeNative]::OwnMenu($handle, $Owner, $true)
+      $info.visibleMenuItems = @()
+      if ($info.provenOwnedMenu -and $info.class -eq '#32768') {
+        foreach ($item in [ShellSmokeNative]::PopupItems($handle)) {
+          $info.visibleMenuItems += [ordered]@{ menu = $item.menu; index = $item.index; name = $item.text; state = $item.state; type = $item.type; rectangleAvailable = $item.rectangleAvailable; rect = [ordered]@{ left = $item.rect.left; top = $item.rect.top; right = $item.rect.right; bottom = $item.rect.bottom } }
+        }
+      }
       $diagnostic.newOwnProcessWindows += $info
     }
     $conditions = [System.Windows.Automation.Condition[]]@(
@@ -308,6 +365,27 @@ function Find-Menu([IntPtr]$Owner, [string[]]$Names, [long[]]$Before) {
   if ($unique.Count -gt 1) { Blocked 'More than one owned context-menu control matched.' }
   if ($unique.Count -eq 1) { return @($unique.Values)[0] }
   return $null
+}
+function Find-VisibleClassicMenu([IntPtr]$Owner, [string[]]$Names, [long[]]$Before) {
+  $matches = @{}
+  foreach ($handle in [ShellSmokeNative]::Windows()) {
+    $newlyVisible = $Before -notcontains $handle.ToInt64()
+    if (-not [ShellSmokeNative]::IsWindowVisible($handle) -or [ShellSmokeNative]::WindowClass($handle) -ne '#32768' -or -not [ShellSmokeNative]::OwnMenu($handle, $Owner, $newlyVisible)) { continue }
+    foreach ($item in [ShellSmokeNative]::PopupItems($handle)) {
+      $name = $item.text.Replace('&','').Split([char]9)[0].Trim()
+      if ($Names -contains $name -and $item.rectangleAvailable -and ($item.state -band 3) -eq 0 -and ($item.type -band 0x800) -eq 0) {
+        $key = [string]$item.menu + ':' + $item.index
+        $matches[$key] = [pscustomobject]@{ window = $handle.ToInt64(); menu = $item.menu; index = $item.index; name = $name; newlyVisible = $newlyVisible }
+      }
+    }
+  }
+  if ($matches.Count -gt 1) { Blocked 'More than one visible owned native menu item matched.' }
+  if ($matches.Count -eq 1) { return @($matches.Values)[0] }
+  return $null
+}
+function Click-VisibleClassicMenu([IntPtr]$Owner, $Item) {
+  if ($null -eq (Own-Explorer)) { Blocked 'Owned Explorer location changed before actual menu click.' }
+  if (-not [ShellSmokeNative]::ClickPopupItem($Owner, [IntPtr][long]$Item.window, $Item.menu, $Item.index, $Item.name, $Item.newlyVisible)) { Blocked 'Visible native menu rectangle/point/ownership could not be revalidated for actual mouse input.' }
 }
 function Send-Selection([string]$Round) {
   $window = Own-Explorer
@@ -362,11 +440,22 @@ function Send-Selection([string]$Round) {
         # A popup disappearing during Invoke can invalidate its UIA element.
         # The real native queue/window result remains mandatory before any pass.
         try { Invoke-Element $item } catch { if ($_.Exception.Message.StartsWith('UNVERIFIED:')) { throw } }
-        return [ordered]@{ selectedFiles = @($selected.name); selectedPathsVerified = $true; actualMenuInvoked = $true; trigger = $trigger; showMoreOptionsInvoked = $expanded }
+        return [ordered]@{ selectedFiles = @($selected.name); selectedPathsVerified = $true; actualMenuInvoked = $true; trigger = $trigger; menuAccess = 'uia_invoke'; showMoreOptionsInvoked = $expanded }
+      }
+      $classic = Find-VisibleClassicMenu $owner @('发送到其他设备') $beforeMenus
+      if ($null -ne $classic) {
+        Confirm-SelectedPaths $window $selected
+        Record-MenuDiagnostic $owner $beforeMenus $Round $trigger
+        Click-VisibleClassicMenu $owner $classic
+        return [ordered]@{ selectedFiles = @($selected.name); selectedPathsVerified = $true; actualMenuInvoked = $true; trigger = $trigger; menuAccess = 'visible_classic_menu_mouse'; menuWindow = $classic.window; menu = $classic.menu; menuIndex = $classic.index; menuText = $classic.name; showMoreOptionsInvoked = $expanded }
       }
       if (-not $expanded) {
         $more = Find-Menu $owner @('Show more options','显示更多选项') $beforeMenus
         if ($null -ne $more) { Invoke-Element $more; $expanded = $true }
+        else {
+          $classicMore = Find-VisibleClassicMenu $owner @('Show more options','显示更多选项') $beforeMenus
+          if ($null -ne $classicMore) { Click-VisibleClassicMenu $owner $classicMore; $expanded = $true }
+        }
       }
       Start-Sleep -Milliseconds 200
     } while ([DateTime]::UtcNow -lt $deadline)
