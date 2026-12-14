@@ -1,6 +1,6 @@
 [package]
 name = "quick-transfer-desktop"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -22,6 +22,7 @@ tokio-util = { version = "=0.7.20", features = ["rt"] }
 quick-transfer-lan = { path = "../../crates/transfer-lan" }
 getrandom = "0.4.4"
 hostname = "=0.4.2"
+libc = "0.2"
 reqwest = { version = "=0.13.5", default-features = false }
 
 [[bin]]

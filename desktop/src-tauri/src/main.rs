@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod bridge;
 mod lifecycle;
+#[cfg(target_os = "macos")]
+mod permissions;
 mod reveal;
 mod shell;
 mod updates;
@@ -88,6 +90,14 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            #[cfg(target_os = "macos")]
+            if matches!(event, tauri::WindowEvent::Focused(true)) {
+                static REQUESTED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !REQUESTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    tauri::async_runtime::spawn_blocking(permissions::request_local_network_access);
+                }
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
@@ -127,6 +137,7 @@ fn main() {
                 lifecycle::show(app);
             }
             if matches!(event, tauri::RunEvent::Ready) {
+                lifecycle::show(app);
                 let _ = app.emit("desktop-changed", ());
             }
         });
