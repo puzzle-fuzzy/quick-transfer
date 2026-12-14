@@ -59,6 +59,7 @@ async function ready(url: string, child: ChildProcess, log: string) {
 }
 
 async function check(name: string, work: () => Promise<void>) {
+  if (process.env.QUICK_TRANSFER_E2E_UI_REVIEW && !['电脑与手机首屏布局及键盘入口', '自动握手后直连多文件部分接收，未选择文件不传输', '逐文件失败保留成功结果，单项重试和新批次可与旧文件共存'].includes(name)) return;
   if (process.env.QUICK_TRANSFER_E2E_FILTER && !name.includes(process.env.QUICK_TRANSFER_E2E_FILTER)) return;
   const started = performance.now();
   await work();
@@ -105,6 +106,29 @@ async function assertNoHorizontalOverflow(page: Page) {
 }
 
 async function screenshot(page: Page, name: string) {
+  if (process.env.QUICK_TRANSFER_E2E_UI_REVIEW) {
+    const original = page.viewportSize();
+    for (const width of [1280, 390, 320]) {
+      await page.setViewportSize({ width, height: 844 });
+      await expect(page.locator('header.site-header')).toHaveCount(1);
+      await expect(page.locator('main.workspace')).toHaveCount(1);
+      const scrolling = await page.evaluate(async () => {
+        const expected = Math.min(120, Math.max(0, document.documentElement.scrollHeight - innerHeight));
+        scrollTo(0, expected);
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const actual = scrollY;
+        scrollTo(0, 0);
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return { expected, actual };
+      });
+      expect(Math.abs(scrolling.actual - scrolling.expected)).toBeLessThanOrEqual(1);
+      await assertNoHorizontalOverflow(page);
+      await page.screenshot({ path: join(artifactDirectory, `${name}-${width}.png`), fullPage: true, style: '[data-testid="room-code-display"] { visibility: hidden !important; }' });
+      if (width === 390) await page.screenshot({ path: join(artifactDirectory, `${name}-${width}-viewport.png`), style: '[data-testid="room-code-display"] { visibility: hidden !important; }' });
+    }
+    if (original) await page.setViewportSize(original);
+    return;
+  }
   await assertNoHorizontalOverflow(page);
   await page.screenshot({ path: join(artifactDirectory, `${name}.png`), fullPage: true });
 }
@@ -343,6 +367,8 @@ async function transfer(forceRelay: boolean, mobileReceiver: boolean) {
       for (const sample of receivedSamples) await receiver.getByTestId(`file-select-${await logicalFileId(receiver, sample.name)}`).check();
       await expect(receiver.getByTestId(`file-select-${skippedId}`)).not.toBeChecked();
       await expect(receiver.getByTestId("accept-transfer")).toContainText("2");
+      await expect(receiver.getByTestId("receive-selection-summary")).toHaveText('已选 2 / 3 个');
+      await expect(receiver.getByTestId("accept-transfer")).toHaveText(/接收 2 个文件.*(?:KB|MB| B)/);
       await paired.receiverContext.grantPermissions(["clipboard-read", "clipboard-write"], { origin: baseUrl });
       await receiver.setViewportSize({ width: 320, height: 844 });
       await receiver.getByRole("button", { name: "复制房间码", exact: true }).click();
@@ -356,6 +382,7 @@ async function transfer(forceRelay: boolean, mobileReceiver: boolean) {
     await expect(receiver.locator("a[download]")).toHaveCount(receivedSamples.length, { timeout: 45_000 });
     await expect(receiver.getByText("已接收", { exact: true }).first()).toBeVisible();
     if (skippedId) {
+      await expect(receiver.getByTestId('transfer-summary')).toContainText('未选择 1');
       for (const page of [sender, receiver]) await expect(page.getByTestId(`file-row-${skippedId}`)).toContainText("未选择");
       await expect(receiver.locator(`a[download=${JSON.stringify(samples[2].name)}]`)).toHaveCount(0);
       const storedNames = await receiver.evaluate(async () => {
@@ -511,7 +538,7 @@ try {
       QUICK_TRANSFER_ORIGIN: baseUrl,
     });
     await ready(`${apiOrigin}/health`, server.child, server.log);
-    const web = start("bun", ["x", "vite", "--config", "web/vite.config.ts", "--host", "127.0.0.1", "--port", String(webPort)], "web", {
+    const web = start("bun", ["x", "vite", "--config", "web/vite.config.ts", "--host", "127.0.0.1", "--port", String(webPort), "--bypass-lock"], "web", {
       QUICK_TRANSFER_BACKEND: apiOrigin,
     });
     await ready(baseUrl, web.child, web.log);
@@ -662,6 +689,8 @@ try {
       const thirdUrl = await third.getAttribute("href");
       expect(await paired.receiver.evaluate(() => (window as unknown as { __opfsFailureCount: number }).__opfsFailureCount)).toBe(1);
       for (const page of [paired.sender, paired.receiver]) await expect(page.getByTestId(`file-row-${secondId}`)).toContainText("失败");
+      await expect(paired.receiver.getByTestId('transfer-summary')).toContainText('失败 1');
+      await expect(paired.receiver.getByText('本批已接收 2 个，失败 1 个。', { exact: true })).toHaveCount(0);
       await expect(paired.receiver.locator('a[download="failure-only-second.bin"]')).toHaveCount(0);
       await saveAndCheck(paired.receiver, files[0].name, files[0].buffer, "failure-first-preserved.txt");
       await saveAndCheck(paired.receiver, files[2].name, files[2].buffer, "failure-third-continued.txt");
@@ -675,6 +704,7 @@ try {
       await expect(third).toHaveAttribute("href", thirdUrl!);
       await paired.receiver.getByTestId("accept-transfer").click();
       await saveAndCheck(paired.receiver, files[1].name, files[1].buffer, "failure-second-retried.bin");
+      await expect(paired.receiver.getByTestId('transfer-summary')).toHaveCount(0);
       for (const file of files) await expect(fileRow(paired.receiver, file.name)).toHaveCount(1);
       const secondUrl = await paired.receiver.locator('a[download="failure-only-second.bin"]').getAttribute("href");
       // 无需先清理已经成功的三个结果，新offer仅选择新文件。
@@ -720,6 +750,8 @@ try {
       await expect(paired.receiver.locator("a[download]")).toHaveCount(6);
       await screenshot(paired.receiver, "same-name-two-independent-results");
       await paired.receiver.getByTestId("clear-received").click();
+      await expect(paired.receiver.getByTestId('confirm-clear-received')).toBeVisible();
+      await screenshot(paired.receiver, 'clear-received-cancel-dialog');
       await paired.receiver.getByRole("button", { name: "继续保存", exact: true }).click();
       await expect(paired.receiver.locator("a[download]")).toHaveCount(6);
       await screenshot(paired.receiver, "new-offer-and-old-results-coexist-mobile");

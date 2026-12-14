@@ -136,6 +136,7 @@ progress::-moz-progress-bar { background: #484848; border-radius: 3px; }
 .end-dialog h2 { font-size: 18px; margin-bottom: 12px; }
 .end-dialog p { color: #737373; font-size: 14px; line-height: 1.8; }
 .end-dialog .dialog-error { color: #333; margin-top: 12px; }
+.end-dialog .diagnostics-feedback { color: #333; min-height: 3.6em; margin-top: 12px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 24px; }
 
 @media (max-width: 680px) {

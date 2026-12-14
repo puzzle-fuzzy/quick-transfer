@@ -101,7 +101,7 @@ function FileList({
             <div className="file-detail">
               <div className="file-name">{file.name}</div>
               <div className="file-meta">
-                <span>{formatBytes(file.size)}</span>
+                {!active && <span>{formatBytes(file.size)}</span>}
                 <span className="file-state">
                   {complete && <Check size={13} aria-hidden="true" />}
                   {selectable && !checked ? '未选择' : complete && view.role === 'sender' && file.peerDeviceName ? `${file.peerDeviceName} 已接收` : labels[file.status]}
@@ -285,19 +285,19 @@ export default function App() {
     ['已拒收', view.files.filter((file) => file.status === 'rejected').length],
   ] as const;
   const resultSummary = resultCounts.filter(([, count]) => count > 0).map(([label, count]) => `${label} ${count}`).join(' · ');
+  const allReceived = view.files.length > 0 && view.files.every(file => file.status === 'received' || file.status === 'download-requested');
+  const notReceived = resultCounts[3][1] + resultCounts[4][1];
+  const equivalentResultNotice = `本批已接收 ${resultCounts[0][1]} 个${resultCounts[1][1] ? `，失败 ${resultCounts[1][1]} 个` : ''}${notReceived ? `，未接收 ${notReceived} 个` : ''}。`;
+  // 只合并与现有汇总完全相同的结果；历史与本批不同或附带待发信息时保留原提示。
+  const redundantResultNotice = view.phase === 'ready' && Boolean(resultSummary) && !allReceived && resultCounts[2][1] === 0 && view.notice === equivalentResultNotice;
   const hasReceivedFiles = view.role === 'receiver' && view.files.some((file) => file.downloadUrl);
   const hasVolatileFiles = view.role === 'receiver' && view.files.some((file) => file.downloadUrl && !file.recoverable);
   const canRetryConnection = hasRoom && ['reconnecting', 'error'].includes(view.phase);
-  const waitingText = view.phase === 'closed' ? '当前会话已结束。'
-    : view.phase === 'waiting-peer' ? '等待新成员加入后继续接收文件'
-      : view.phase === 'error' ? '连接暂时不可用，请重新连接。'
-      : ['restoring', 'reconnecting'].includes(view.phase) ? '连接恢复后可继续接收文件'
-        : '等待发送方发送文件';
   const showTransferActions = (view.role === 'sender' && !transferring && !ended)
     || (view.role === 'receiver' && view.incoming && !ended)
     || (view.role === 'receiver' && view.files.length > 0)
     || (transferring && !view.incoming)
-    || ended || hasReceivedFiles || canRetryConnection;
+    || hasReceivedFiles || canRetryConnection;
 
   useEffect(() => {
     const input = fileInput.current;
@@ -458,7 +458,7 @@ export default function App() {
           >
             选择文件
           </button>
-          <span className="drop-hint">也可以把文件拖到这里</span>
+          <span className="drop-hint">或拖入文件</span>
         </div>
       )}
     </>
@@ -506,7 +506,7 @@ export default function App() {
             <button className="icon-button" type="button" aria-label="关闭房间导航提示" onClick={() => setNavigationTarget(null)}><X size={17} aria-hidden="true" /></button>
           </div>
         )}
-        {view.notice && !['等待对方接收。', '等待对方选择接收文件。'].includes(view.notice) && <p className="message message-notice" role="status">{view.notice}</p>}
+        {view.notice && !redundantResultNotice && !['等待对方接收。', '等待对方选择接收文件。'].includes(view.notice) && <p className="message message-notice" role="status">{view.notice}</p>}
 
         {!hasRoom ? (
           <div className="setup-grid">
@@ -610,7 +610,7 @@ export default function App() {
               {view.mode === 'relay' && <span className="connection-mode" data-testid="connection-mode">加密中转</span>}
             </div>
 
-            <div className="transfer-body">
+            {(view.role === 'sender' || view.files.length > 0 || view.phase === 'ready') && <div className="transfer-body">
               <div className="section-heading">
                 <h2>{view.role === 'sender' ? '发送文件' : '接收文件'}</h2>
                 {view.role === 'receiver' && view.files.length > 0 && (
@@ -630,10 +630,10 @@ export default function App() {
                     />
                     全选
                   </label>
-                  <span className="muted" data-testid="receive-selection-summary">已选 {chosenFiles.length} / {incomingFiles.length} 个 · {formatBytes(chosenBytes)}</span>
+                  <span className="muted" data-testid="receive-selection-summary">已选 {chosenFiles.length} / {incomingFiles.length} 个</span>
                 </div>
               )}
-              {resultSummary && <p className="transfer-summary" data-testid="transfer-summary" role="status">{resultSummary}</p>}
+              {resultSummary && !allReceived && <p className="transfer-summary" data-testid="transfer-summary" role="status">{resultSummary}</p>}
               <FileList
                 view={view}
                 onDownload={(id) => engine.downloadRequested(id)}
@@ -650,10 +650,10 @@ export default function App() {
                 onRemove={(id) => engine.removePendingFile(id)}
                 canRemove={canSelect}
               />
-              {view.role === 'receiver' && view.files.length === 0 && (
-                <div className="waiting-files">{waitingText}</div>
+              {view.role === 'receiver' && view.files.length === 0 && view.phase === 'ready' && (
+                <div className="waiting-files">等待发送方发送文件</div>
               )}
-            </div>
+            </div>}
 
             {showTransferActions && <div className="transfer-actions">
               {canRetryConnection && (
@@ -730,7 +730,6 @@ export default function App() {
                   取消传输
                 </button>
               )}
-              {ended && <span className="muted">{view.phase === 'closed' ? '重新创建或加入房间后可继续传输。' : '可以重新连接，或重新开始。'}</span>}
               {hasReceivedFiles && !view.incoming && ['ready', 'closed', 'waiting-peer', 'reconnecting'].includes(view.phase) && (
                 <button
                   className="button button-quiet"

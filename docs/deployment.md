@@ -19,6 +19,8 @@
 
 [release.json](https://transfer.yxswy.com/release.json) 提供当前应用版本与源码提交。后续仅修改文档或验收脚本时，仓库最新提交可以晚于应用源码提交。完整产物摘要位于发布目录的 `release-manifest.json`。
 
+2026-12-14 按界面精简要求完成的网页辅助文案与排障反馈布局调整，仅在本地验证后同步 `main`，未因规范通知额外部署生产。线上仍为上表的 `0.1.1` / `53780fceae5d8b9dd85f5aaf20cfc09326521e83`；本地界面验收见 `verification.md`。
+
 ## 配置与文件
 
 | 仓库文件 | 生产用途 |

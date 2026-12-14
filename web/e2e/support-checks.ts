@@ -11,15 +11,37 @@ export interface SupportOptions {
   deniedClipboard?: boolean;
   onBrowserError?: (message: string) => void;
 }
-export interface SupportResult { pages: string[]; diagnostics: boolean; copied: boolean; deniedClipboard?: boolean; lateClipboard?: string[]; focusReturned?: boolean; newHttpRequests: number }
+export interface SupportResult { pages: string[]; diagnostics: boolean; copied: boolean; deniedClipboard?: boolean; lateClipboard?: string[]; focusReturned?: boolean; newHttpRequests: number; layoutDeltas?: { state: string; width: number; maxPixels: number }[] }
 async function capture(page: Page, options: SupportOptions, state: string) {
   for (const width of [1280, 390, 320]) {
     await page.setViewportSize({ width, height: 844 });
     const size = await page.evaluate(() => ({ width: innerWidth, content: document.documentElement.scrollWidth }));
     expect(size.content).toBeLessThanOrEqual(size.width + 1);
-    await page.screenshot({ path: join(options.artifacts, `${options.prefix}-${state}-${width}.png`), fullPage: true, mask: [page.getByTestId('room-code-display')], maskColor: '#d4d4d4' });
+    await page.screenshot({ path: join(options.artifacts, `${options.prefix}-${state}-${width}.png`), fullPage: true, style: '[data-testid="room-code-display"] { visibility: hidden !important; }' });
   }
   await page.setViewportSize({ width: 390, height: 844 });
+}
+
+async function dialogGeometry(page: Page) {
+  const frames: Record<number, number[]> = {};
+  for (const width of [1280, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    frames[width] = await page.locator('dialog[open]').evaluate(dialog => [dialog, ...dialog.querySelectorAll('.dialog-actions button')].flatMap(element => {
+      const bounds = element.getBoundingClientRect(); return [bounds.x, bounds.y, bounds.width, bounds.height];
+    }));
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  return frames;
+}
+async function stableFeedback(page: Page, baseline: Record<number, number[]>, result: SupportResult, state: string) {
+  const current = await dialogGeometry(page);
+  for (const width of [1280, 390, 320]) {
+    const delta = Math.max(...current[width].map((value, index) => Math.abs(value - baseline[width][index])));
+    result.layoutDeltas ??= [];
+    result.layoutDeltas.push({ state, width, maxPixels: Math.round(delta * 100) / 100 });
+    expect(delta, `${state}: dialog/buttons must keep their position at ${width}px`).toBeLessThanOrEqual(1);
+  }
 }
 
 async function informationPage(page: Page, options: SupportOptions, name: string, path: string) {
@@ -85,9 +107,12 @@ export async function verifySupport(page: Page, options: SupportOptions): Promis
     await page.getByTestId('open-diagnostics').click();
     const report = page.getByTestId('diagnostics-report');
     await expect(report).toBeVisible();
+    const beforeSuccess = await dialogGeometry(page);
     const text = await report.inputValue(); validateReport(text, forbidden, options);
     await page.getByTestId('copy-diagnostics').click();
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(text);
+    await expect(page.locator('dialog[open]').getByRole('status')).toContainText('已复制');
+    await stableFeedback(page, beforeSuccess, result, 'copy-success');
     result.copied = true;
     await capture(page, options, 'diagnostics');
     await page.keyboard.press('Escape'); await expect(report).not.toBeVisible();
@@ -97,6 +122,7 @@ export async function verifySupport(page: Page, options: SupportOptions): Promis
 
     await page.getByTestId('open-diagnostics').click(); await expect(report).toBeVisible();
     if (options.deniedClipboard) {
+      const beforeDenied = await dialogGeometry(page);
       await page.evaluate(() => {
         const original = navigator.clipboard.writeText;
         const test = window as unknown as { __restoreSupportClipboard: () => void };
@@ -106,6 +132,7 @@ export async function verifySupport(page: Page, options: SupportOptions): Promis
       try {
         await page.getByTestId('copy-diagnostics').click();
         await expect(page.getByText(/手动复制/).last()).toBeVisible();
+        await stableFeedback(page, beforeDenied, result, 'copy-denied');
         await expect(report).toBeVisible();
         await report.selectText();
         expect(await report.evaluate(element => (element as HTMLTextAreaElement).selectionEnd - (element as HTMLTextAreaElement).selectionStart)).toBe((await report.inputValue()).length);
@@ -137,7 +164,7 @@ export async function verifySupport(page: Page, options: SupportOptions): Promis
           await expect(report).toBeVisible();
           await expect(page.getByTestId('copy-diagnostics')).toBeEnabled();
           await expect(page.getByTestId('copy-diagnostics')).toHaveText('复制排障信息');
-          await expect(page.locator('dialog[open]').getByRole('status')).toHaveCount(0);
+          await expect(page.locator('dialog[open]').getByRole('status')).toBeEmpty();
           validateReport(await report.inputValue(), forbidden, options);
           result.lateClipboard.push(outcome);
           await page.keyboard.press('Escape'); await expect(report).not.toBeVisible();
