@@ -18,6 +18,7 @@ pub enum ShellError {
     UnsafeManifest,
     InvalidManifest,
     ManifestIo,
+    #[cfg(target_os = "macos")]
     ServiceIo,
 }
 impl fmt::Display for ShellError {
@@ -29,6 +30,7 @@ impl fmt::Display for ShellError {
             Self::UnsafeManifest => "拒绝不属于本应用私有目录的文件打开请求。",
             Self::InvalidManifest => "文件选择请求已损坏，请重新选择。",
             Self::ManifestIo => "无法读取或清理文件选择请求，请重试。",
+            #[cfg(target_os = "macos")]
             Self::ServiceIo => "无法安装或移除访达服务，请重试。",
         })
     }

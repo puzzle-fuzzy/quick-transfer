@@ -59,10 +59,12 @@ struct Model {
     error: Option<String>,
     receive_dir: PathBuf,
     data_dir: PathBuf,
+    discovery_error: Option<String>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
+    discovery_error: Option<String>,
     ready: bool,
     alias: String,
     devices: Vec<Device>,
@@ -117,6 +119,7 @@ impl DesktopState {
     pub fn snapshot(&self) -> Snapshot {
         let model = self.model.lock().expect("desktop model");
         Snapshot {
+            discovery_error: model.discovery_error.clone(),
             ready: model.ready,
             alias: model.alias.clone(),
             devices: model.devices.clone(),
@@ -280,7 +283,7 @@ impl DesktopState {
                 self.starting.store(false, Ordering::SeqCst);
                 self.error(
                     &app,
-                    "无法启动局域网传输，请允许本地网络访问并检查下载文件夹权限，再重新打开快传。"
+                    "无法启动局域网传输，请允许本地网络访问并检查下载文件夹权限，然后退出并重新打开快传。"
                         .into(),
                 );
                 return;
@@ -289,10 +292,13 @@ impl DesktopState {
         let mut events = node.subscribe();
         let stop = CancellationToken::new();
         *self.stopping.lock().expect("stopping") = Some(stop.clone());
+        let issues = node.discovery_issues().await;
         let devices = node.devices().await;
         let offers = node.pending_offers().await;
         {
             let mut model = self.model.lock().expect("desktop model");
+            model.discovery_error = discovery_message(&issues);
+            write_discovery_diagnostics(&model.data_dir, &issues);
             model.devices = devices;
             for offer in &offers {
                 offer_rows(&mut model, offer);
@@ -340,6 +346,10 @@ impl DesktopState {
         let mut model = self.model.lock().expect("desktop model");
         match event {
             LanEvent::DevicesChanged { devices } => model.devices = devices,
+            LanEvent::DiscoveryChanged { issues } => {
+                model.discovery_error = discovery_message(&issues);
+                write_discovery_diagnostics(&model.data_dir, &issues);
+            }
             LanEvent::OfferReceived { offer } => {
                 offer_rows(&mut model, &offer);
                 model.offers.retain(|old| old.id != offer.id);
@@ -513,6 +523,92 @@ impl DesktopState {
                 ["waiting", "preparing", "pending", "sending", "receiving"]
                     .contains(&file.status.as_str())
             })
+    }
+}
+
+// One local, bounded snapshot for diagnosing OS UDP failures. No device/room/file
+// metadata, addresses or identity material is collected or uploaded.
+fn write_discovery_diagnostics(
+    data: &std::path::Path,
+    issues: &[quick_transfer_lan::DiscoveryIssue],
+) {
+    use std::io::Write;
+    if !data.is_absolute() {
+        return;
+    }
+    let Ok(id) = random_id() else {
+        return;
+    };
+    let temp = data.join(format!(".lan-discovery-{id}.tmp"));
+    let report = data.join("lan-discovery.json");
+    let result = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        let content = serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS,"discoveryIssues":issues});
+        file.write_all(content.to_string().as_bytes())?;
+        drop(file);
+        #[cfg(windows)]
+        if let Err(error) = std::fs::remove_file(&report)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+        std::fs::rename(&temp, report)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+}
+
+fn discovery_message(issues: &[quick_transfer_lan::DiscoveryIssue]) -> Option<String> {
+    (!issues.is_empty())
+        .then(|| "暂时无法发现附近设备。请允许快传访问本地网络，并检查网络连接。".into())
+}
+#[tauri::command]
+pub fn desktop_platform() -> &'static str {
+    std::env::consts::OS
+}
+#[tauri::command]
+pub fn retry_local_network(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<(), String> {
+    if state.installing.load(Ordering::SeqCst) {
+        return Err("正在安装更新，请稍候。".into());
+    }
+    let (data, receive) = {
+        let mut model = state.model.lock().expect("desktop model");
+        if model.ready {
+            return Ok(());
+        }
+        model.error = None;
+        (model.data_dir.clone(), model.receive_dir.clone())
+    };
+    if !data.is_absolute() || !receive.is_absolute() {
+        return Err("正在启动，请稍后重试。".into());
+    }
+    let runtime = state.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        runtime.start(app, data, receive).await;
+    });
+    Ok(())
+}
+#[tauri::command]
+pub fn open_local_network_settings() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open").arg("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_LocalNetwork").spawn().map_err(|_| "无法打开系统设置，请在隐私与安全性中允许快传访问本地网络。".to_string())?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("请在系统防火墙中允许快传访问当前局域网。".into())
     }
 }
 

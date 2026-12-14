@@ -1,5 +1,221 @@
 use super::*;
 
+#[derive(Clone)]
+struct ScriptedDatagram {
+    send: Arc<Mutex<tokio::sync::mpsc::UnboundedReceiver<std::io::Result<()>>>>,
+    receive: Arc<Mutex<tokio::sync::mpsc::UnboundedReceiver<std::io::Result<Vec<u8>>>>>,
+    observed: tokio::sync::mpsc::UnboundedSender<&'static str>,
+}
+
+struct DatagramScript {
+    send: tokio::sync::mpsc::UnboundedSender<std::io::Result<()>>,
+    receive: tokio::sync::mpsc::UnboundedSender<std::io::Result<Vec<u8>>>,
+    observed: tokio::sync::mpsc::UnboundedReceiver<&'static str>,
+}
+
+fn scripted_datagram() -> (ScriptedDatagram, DatagramScript) {
+    let (send, sends) = tokio::sync::mpsc::unbounded_channel();
+    let (receive, receives) = tokio::sync::mpsc::unbounded_channel();
+    let (observed, observations) = tokio::sync::mpsc::unbounded_channel();
+    (
+        ScriptedDatagram {
+            send: Arc::new(Mutex::new(sends)),
+            receive: Arc::new(Mutex::new(receives)),
+            observed,
+        },
+        DatagramScript {
+            send,
+            receive,
+            observed: observations,
+        },
+    )
+}
+
+impl discovery::DatagramIo for ScriptedDatagram {
+    async fn send_to(&self, data: &[u8], _target: SocketAddr) -> std::io::Result<usize> {
+        let result = self.send.lock().await.try_recv().unwrap_or(Ok(()));
+        self.observed.send("send").unwrap();
+        result.map(|()| data.len())
+    }
+
+    async fn recv_from(&self, data: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        let result = self.receive.lock().await.recv().await.unwrap();
+        self.observed.send("receive").unwrap();
+        result.map(|bytes| {
+            data[..bytes.len()].copy_from_slice(&bytes);
+            (bytes.len(), "127.0.0.1:53318".parse().unwrap())
+        })
+    }
+}
+
+impl DatagramScript {
+    async fn observed(&mut self, stage: &str) {
+        timeout(Duration::from_secs(1), async {
+            while self.observed.recv().await.unwrap() != stage {}
+        })
+        .await
+        .expect("expected UDP I/O did not occur");
+    }
+
+    fn drain_observations(&mut self) {
+        while self.observed.try_recv().is_ok() {}
+    }
+}
+
+async fn discovery_event(events: &mut broadcast::Receiver<LanEvent>) -> Vec<DiscoveryIssue> {
+    let event = timeout(Duration::from_secs(1), events.recv())
+        .await
+        .expect("missing discovery event")
+        .unwrap();
+    match event {
+        LanEvent::DiscoveryChanged { issues } => issues,
+        event => panic!("unexpected event: {event:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_diagnostics_publish_deduplicate_and_recover_each_stage_independently() {
+    let (_directory, node) = test_node("diagnostics", Duration::from_secs(10)).await;
+    let (socket, mut script) = scripted_datagram();
+    script
+        .receive
+        .send(Err(std::io::Error::from_raw_os_error(12345)))
+        .unwrap();
+    let task = tokio::spawn(discover(
+        node.inner.clone(),
+        socket,
+        DiscoveryConfig {
+            interval: Duration::from_secs(10),
+            ttl: Duration::from_secs(30),
+            ..DiscoveryConfig::default()
+        },
+    ));
+    script.observed("receive").await;
+    // No subscription existed when the error occurred. Startup can still read it.
+    let receive_issue = node.discovery_issues().await;
+    assert_eq!(receive_issue.len(), 1);
+    assert_eq!(receive_issue[0].stage, "receive");
+    let mut events = node.subscribe();
+    script.drain_observations();
+
+    script
+        .send
+        .send(Err(std::io::ErrorKind::PermissionDenied.into()))
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let both = discovery_event(&mut events).await;
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0].stage, "send");
+    assert_eq!(both[0].kind, "permission_denied");
+    assert_eq!(both[1], receive_issue[0]);
+    assert_eq!(node.discovery_issues().await, both);
+    script.drain_observations();
+
+    script
+        .send
+        .send(Err(std::io::ErrorKind::PermissionDenied.into()))
+        .unwrap();
+    script
+        .receive
+        .send(Err(std::io::Error::from_raw_os_error(12345)))
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    // Wait for both actual I/O completions, rather than testing only the reducer.
+    let mut completed = BTreeSet::new();
+    while completed.len() < 2 {
+        completed.insert(
+            timeout(Duration::from_secs(1), script.observed.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    assert_eq!(node.discovery_issues().await, both);
+    assert!(matches!(
+        events.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
+
+    // Successful send clears only send, even though receive still has a failure.
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert_eq!(discovery_event(&mut events).await, receive_issue);
+    // Even a malformed packet is successful receive I/O, not a discovery failure.
+    script
+        .receive
+        .send(Ok(b"not a valid announcement".to_vec()))
+        .unwrap();
+    assert!(discovery_event(&mut events).await.is_empty());
+    assert!(node.discovery_issues().await.is_empty());
+    assert!(node.devices().await.is_empty());
+    node.shutdown().await;
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_receive_failures_back_off_without_stopping_announcements_or_delaying_shutdown() {
+    let (_directory, node) = test_node("backoff", Duration::from_secs(10)).await;
+    let (socket, mut script) = scripted_datagram();
+    for _ in 0..8 {
+        script
+            .receive
+            .send(Err(std::io::ErrorKind::PermissionDenied.into()))
+            .unwrap();
+    }
+    let task = tokio::spawn(discover(
+        node.inner.clone(),
+        socket,
+        DiscoveryConfig {
+            interval: Duration::from_millis(100),
+            ..DiscoveryConfig::default()
+        },
+    ));
+    script.observed("receive").await;
+    for millis in [100, 200, 400, 800, 1600, 3000, 3000] {
+        script.drain_observations();
+        tokio::time::advance(Duration::from_millis(millis - 1)).await;
+        tokio::task::yield_now().await;
+        let mut saw_send = false;
+        while let Ok(stage) = script.observed.try_recv() {
+            assert_ne!(stage, "receive", "receive retried before backoff elapsed");
+            saw_send |= stage == "send";
+        }
+        if millis > 100 {
+            assert!(saw_send, "receive backoff blocked announcements");
+        }
+        tokio::time::advance(Duration::from_millis(1)).await;
+        script.observed("receive").await;
+    }
+    // A successful receive resets the accumulated delay, even if its packet is
+    // not a valid announcement. The next failure must begin at 100ms again.
+    script.receive.send(Ok(vec![])).unwrap();
+    tokio::time::advance(Duration::from_secs(3)).await;
+    script.observed("receive").await;
+    assert!(node.discovery_issues().await.is_empty());
+    for _ in 0..2 {
+        script
+            .receive
+            .send(Err(std::io::ErrorKind::PermissionDenied.into()))
+            .unwrap();
+    }
+    script.observed("receive").await;
+    script.drain_observations();
+    tokio::time::advance(Duration::from_millis(99)).await;
+    tokio::task::yield_now().await;
+    while let Ok(stage) = script.observed.try_recv() {
+        assert_ne!(stage, "receive");
+    }
+    tokio::time::advance(Duration::from_millis(1)).await;
+    script.observed("receive").await;
+    let cancelled_at = tokio::time::Instant::now();
+    node.inner.shutdown.cancel();
+    timeout(Duration::from_millis(1), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tokio::time::Instant::now(), cancelled_at);
+    node.shutdown().await;
+}
+
 async fn test_node(alias: &str, offer_timeout: Duration) -> (tempfile::TempDir, LanNode) {
     let directory = tempfile::tempdir().unwrap();
     let mut config = LanConfig::new(alias, directory.path());

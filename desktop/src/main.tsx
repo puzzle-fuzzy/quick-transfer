@@ -9,9 +9,9 @@ interface SourceFile { id: string; name: string; size: number }
 interface Device { fingerprint: string; alias: string; address: string }
 interface Offer { id: string; peer: Device; files: SourceFile[] }
 interface Transfer { id: string; transferId: string; name: string; peer: string; direction: 'send' | 'receive'; status: string; bytes: number; total: number; saved: boolean; error?: string }
-interface Snapshot { ready: boolean; alias: string; devices: Device[]; files: SourceFile[]; offers: Offer[]; transfers: Transfer[]; busy: boolean; error: string | null }
+interface Snapshot { ready: boolean; discoveryError: string | null; alias: string; devices: Device[]; files: SourceFile[]; offers: Offer[]; transfers: Transfer[]; busy: boolean; error: string | null }
 interface UpdateState { phase: string; version?: string; notes?: string; downloaded: number; total?: number; error?: string }
-const empty: Snapshot = { ready: false, alias: '', devices: [], files: [], offers: [], transfers: [], busy: false, error: null };
+const empty: Snapshot = { ready: false, discoveryError: null, alias: '', devices: [], files: [], offers: [], transfers: [], busy: false, error: null };
 const sizes = (n: number) => n < 1000 ? `${n} B` : n < 1_000_000 ? `${(n / 1000).toFixed(1)} KB` : `${(n / 1_000_000).toFixed(1)} MB`;
 const labels: Record<string, string> = { preparing: '准备中', pending: '等待接收', waiting: '等待接收', sending: '发送中', receiving: '接收中', received: '已完成', failed: '失败', cancelled: '已取消', skipped: '未选择', rejected: '已拒收' };
 
@@ -22,6 +22,7 @@ function App() {
   const [error, setError] = useState('');
   const [updates, setUpdates] = useState<UpdateState>({ phase: 'idle', downloaded: 0 });
   const [version, setVersion] = useState('');
+  const [platform, setPlatform] = useState('');
   const refreshVersion = useRef(0);
   const refresh = async () => { const version = ++refreshVersion.current; const value = await invoke<Snapshot>('desktop_snapshot'); if (version === refreshVersion.current) setSnapshot(value); };
   async function action(command: string, args?: Record<string, unknown>) {
@@ -38,6 +39,7 @@ function App() {
     ];
     void refresh().catch(() => setError('无法启动桌面服务，请退出后重试。'));
     void invoke<string>('desktop_version').then(setVersion);
+    void invoke<string>('desktop_platform').then(setPlatform);
     void invoke<UpdateState>('desktop_update_state').then(setUpdates);
     return () => { mounted = false; for (const pending of subscriptions) void pending.then(unlisten => unlisten()); };
   }, []);
@@ -58,7 +60,7 @@ function App() {
       </nav>
       <button type="button" className="quiet" disabled={!snapshot.ready} onClick={() => void action('open_receive_folder')} aria-label="打开接收文件夹"><FolderOpen size={18} />接收文件夹</button>
     </header>
-    {displayError && <div className="error-banner" role="alert"><span>{displayError}</span><button className="icon" aria-label="关闭提示" onClick={() => { setError(''); void action('clear_desktop_error'); }}><X size={16}/></button></div>}
+    {displayError && <div className="error-banner" role="alert"><span>{displayError}</span>{!snapshot.ready && snapshot.error && <button type="button" onClick={() => void action('retry_local_network')}>重试</button>}<button className="icon" aria-label="关闭提示" onClick={() => { setError(''); void action('clear_desktop_error'); }}><X size={16}/></button></div>}
     {updates.phase === 'available' && updates.notes && <div className="update-notes"><strong>{updates.version}</strong><span>{updates.notes}</span></div>}
     <main>
       {tab === 'send' && <div className="send-layout">
@@ -68,7 +70,8 @@ function App() {
         </section>
         <section className="devices" aria-labelledby="devices-title">
           <div className="section-toolbar"><h2 id="devices-title">附近设备</h2>{!snapshot.ready && <LoaderCircle size={16} className="spinner" aria-label="正在启动"/>}</div>
-          {snapshot.devices.length === 0 ? <div className="empty-state"><p>{snapshot.ready ? '附近暂无设备。请确认另一台电脑已打开快传，并允许本地网络访问。' : '正在查找附近设备…'}</p></div> : <ul className="device-list">{snapshot.devices.map(device => <li key={device.fingerprint}><button type="button" disabled={snapshot.busy || snapshot.files.length === 0} onClick={() => void action('send_to_device', { fingerprint: device.fingerprint }).then(ok => { if (ok) setTab('history'); })} aria-label={`发送到 ${device.alias}`} title={snapshot.files.length === 0 ? '请先选择文件' : undefined}><Monitor size={22}/><span className="device-name">{device.alias}</span><ArrowRight size={18}/></button></li>)}</ul>}
+          {snapshot.discoveryError && <div className="discovery-error" role="alert"><p>{snapshot.discoveryError}</p>{platform === 'macos' && <button type="button" onClick={() => void action('open_local_network_settings')}>系统权限设置</button>}</div>}
+          {snapshot.devices.length === 0 ? (snapshot.discoveryError ? null : <div className="empty-state"><p>{snapshot.ready ? '附近暂无设备。请确认另一台电脑已打开快传，并允许本地网络访问。' : '正在查找附近设备…'}</p></div>) : <ul className="device-list">{snapshot.devices.map(device => <li key={device.fingerprint}><button type="button" disabled={snapshot.busy || snapshot.files.length === 0} onClick={() => void action('send_to_device', { fingerprint: device.fingerprint }).then(ok => { if (ok) setTab('history'); })} aria-label={`发送到 ${device.alias}`} title={snapshot.files.length === 0 ? '请先选择文件' : undefined}><Monitor size={22}/><span className="device-name">{device.alias}</span><ArrowRight size={18}/></button></li>)}</ul>}
           {snapshot.busy && <p className="sending-state" role="status"><LoaderCircle size={15} className="spinner"/>正在发送</p>}
         </section>
       </div>}

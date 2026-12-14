@@ -101,11 +101,15 @@ LocalSend仅作为行为参考：[Windows原生启动参数](https://github.com/
 
 已获授权的真实Mac验收：安装的0.2.0原生.app冷启动接收两份合成文件、热调用追加零字节文件；中文、空格、单引号、`&`、`$`及emoji名称保持完整，同一窗口。新源脚本已安装独立服务目录，Finder真实“发送到其他设备（快传）”菜单双选成功送入完整两文件队列；另一应用的旧同名服务保留。实际900×640及640×480窗口、Cmd+O系统选择器取消、红叉隐藏/重开、Cmd+H隐藏/重开均已检查。0.2.0退出菜单没有正常显示确认，已交主程序修复；不能据此声称生命周期验收全部通过。样本与窗口截图仅存忽略的`.artifacts/desktop/native-0.2.0`。
 
-仍需：Windows真实DLL构建/安装/单选与多选/卸载、安装器签名、真实passive旧版升级后零旧argv启动；修复后的Mac包启动时自动服务安装、服务停用/恢复与原生退出流程复验；正式Developer ID与公证。NSIS语法fixture不是Windows DLL验证，不会放入实际dist目录。
+修复后的0.2.1真实安装包已复验：主窗原生退出确认可取消后重试，确认后进程退出，重新启动空队列且无服务安装冲突；勾选菜单停用会移除自己的服务并保留marker，跨重启不自动重装，重新启用恢复服务并删除marker，无成功弹窗。另一应用工作流的Info.plist及document.wflow摘要前后相同。证据仅存忽略的`.artifacts/desktop/native-0.2.1`。
+
+Windows真实CI [49203949280](https://github.com/yxswy57/quick-transfer/actions/runs/49203949280)已用MSVC 19.52构建COM DLL并通过7项desktop测试；严格Clippy因macOS专用`ServiceIo`在Windows未使用而中止，源代码已将该分支限定macOS，待下一轮CI确认。该轮未到NSIS，也未产生可下载安装包。
+
+仍需：下一轮Windows严格检查及NSIS构建、真实安装/单选与多选/卸载、安装器签名、真实passive旧版升级后零旧argv启动；正式Mac Developer ID与公证。NSIS语法fixture不是Windows DLL或安装器运行验证，不会放入实际dist目录。
 
 ## Windows本地及prod构建入口
 
-`desktop/scripts/build-windows.ps1`在Windows上依次构建原生COM DLL、执行desktop Rust格式/单测/Clippy，再用锁定的本地Tauri CLI构建NSIS。它依赖Bun 1.4.5、Rust 1.100.0、Visual Studio C++/Windows SDK及CMake；不在Mac上把语法检查当Windows构建通过。
+`desktop/scripts/build-windows.ps1`在Windows上依次构建原生COM DLL、执行desktop Rust格式检查、根workspace的`quick-transfer-lan`真实测试与严格Clippy、desktop单测/Clippy，再用锁定的本地Tauri CLI构建NSIS。LAN测试包括其mTLS、双进程及取消路径；仅作为desktop依赖编译不能代替这些测试。CI多播限制及真实Windows设备发现仍按实际结果单列，不把CI当实机。脚本依赖Bun 1.4.5、Rust 1.100.0、Visual Studio C++/Windows SDK及CMake；不在Mac上把语法检查当Windows构建通过。
 
 ```powershell
 # 先在当前进程环境提供项目专用updater私钥及密码，勿写入命令或Git。

@@ -80,6 +80,16 @@ pub struct TransferReport {
     pub files: Vec<FileOutcome>,
 }
 
+/// A local UDP I/O failure, without peer addresses or raw operating-system text.
+/// `stage` is `send` or `receive`; `kind` is a bounded snake_case error category.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DiscoveryIssue {
+    pub stage: String,
+    pub kind: String,
+    pub os_code: Option<i32>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum LanEvent {
@@ -91,6 +101,9 @@ pub enum LanEvent {
     },
     DevicesChanged {
         devices: Vec<Device>,
+    },
+    DiscoveryChanged {
+        issues: Vec<DiscoveryIssue>,
     },
     OfferReceived {
         offer: IncomingOffer,

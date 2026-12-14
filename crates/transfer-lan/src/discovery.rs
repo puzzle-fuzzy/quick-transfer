@@ -1,5 +1,7 @@
 use std::{
     collections::BTreeMap,
+    future::Future,
+    io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -9,9 +11,123 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 
 use crate::{
-    Device, Error, Result,
+    Device, DiscoveryIssue, Error, Result,
     types::{Info, PROTOCOL, valid_id},
 };
+
+#[derive(Clone, Copy)]
+pub(crate) enum IoStage {
+    Send,
+    Receive,
+}
+
+#[derive(Default)]
+pub(crate) struct Issues {
+    send: Option<DiscoveryIssue>,
+    receive: Option<DiscoveryIssue>,
+}
+
+impl Issues {
+    pub(crate) fn snapshot(&self) -> Vec<DiscoveryIssue> {
+        self.send
+            .iter()
+            .chain(self.receive.iter())
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        stage: IoStage,
+        error: Option<&io::Error>,
+    ) -> Option<Vec<DiscoveryIssue>> {
+        let (slot, stage) = match stage {
+            IoStage::Send => (&mut self.send, "send"),
+            IoStage::Receive => (&mut self.receive, "receive"),
+        };
+        let issue = error.map(|error| DiscoveryIssue {
+            stage: stage.into(),
+            kind: error_kind(error.kind()).into(),
+            os_code: error.raw_os_error(),
+        });
+        if *slot == issue {
+            return None;
+        }
+        *slot = issue;
+        Some(self.snapshot())
+    }
+}
+
+fn error_kind(kind: io::ErrorKind) -> &'static str {
+    match kind {
+        io::ErrorKind::PermissionDenied => "permission_denied",
+        io::ErrorKind::NetworkUnreachable => "network_unreachable",
+        io::ErrorKind::HostUnreachable => "host_unreachable",
+        io::ErrorKind::NetworkDown => "network_down",
+        io::ErrorKind::AddrInUse => "addr_in_use",
+        io::ErrorKind::AddrNotAvailable => "addr_not_available",
+        io::ErrorKind::NotConnected => "not_connected",
+        io::ErrorKind::ConnectionRefused => "connection_refused",
+        io::ErrorKind::ConnectionReset => "connection_reset",
+        io::ErrorKind::ConnectionAborted => "connection_aborted",
+        io::ErrorKind::TimedOut => "timed_out",
+        io::ErrorKind::WouldBlock => "would_block",
+        io::ErrorKind::Interrupted => "interrupted",
+        io::ErrorKind::InvalidInput => "invalid_input",
+        io::ErrorKind::Unsupported => "unsupported",
+        io::ErrorKind::OutOfMemory => "out_of_memory",
+        _ => "other",
+    }
+}
+
+// A narrow I/O boundary keeps failure/recovery tests independent of a host's
+// firewall, network permissions and platform-specific error numbers.
+pub(crate) trait DatagramIo: Send + Sync {
+    fn send_to(
+        &self,
+        data: &[u8],
+        target: SocketAddr,
+    ) -> impl Future<Output = io::Result<usize>> + Send;
+    fn recv_from(
+        &self,
+        data: &mut [u8],
+    ) -> impl Future<Output = io::Result<(usize, SocketAddr)>> + Send;
+}
+
+impl DatagramIo for UdpSocket {
+    async fn send_to(&self, data: &[u8], target: SocketAddr) -> io::Result<usize> {
+        UdpSocket::send_to(self, data, target).await
+    }
+
+    async fn recv_from(&self, data: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        UdpSocket::recv_from(self, data).await
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ReceiveBackoff {
+    delay: Duration,
+    retry_at: Option<tokio::time::Instant>,
+}
+
+impl ReceiveBackoff {
+    pub(crate) fn failed(&mut self) {
+        self.delay = (self.delay * 2)
+            .max(Duration::from_millis(100))
+            .min(Duration::from_secs(3));
+        self.retry_at = Some(tokio::time::Instant::now() + self.delay);
+    }
+
+    pub(crate) fn recovered(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) async fn ready(&self) {
+        if let Some(retry_at) = self.retry_at {
+            tokio::time::sleep_until(retry_at).await;
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct DiscoveryConfig {
@@ -150,6 +266,39 @@ pub(crate) fn socket(config: &DiscoveryConfig) -> Result<UdpSocket> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn io_issues_deduplicate_codes_and_never_include_raw_error_text() {
+        let mut issues = Issues::default();
+        let secret_text = "sensitive path, address or payload must stay private";
+        let denied = io::Error::new(io::ErrorKind::PermissionDenied, secret_text);
+        let first = issues.update(IoStage::Send, Some(&denied)).unwrap();
+        assert_eq!(first[0].kind, "permission_denied");
+        assert_eq!(first[0].os_code, None);
+        let serialized = serde_json::to_value(&first).unwrap();
+        assert_eq!(serialized[0]["osCode"], serde_json::Value::Null);
+        assert!(!serialized.to_string().contains(secret_text));
+        assert!(issues.update(IoStage::Send, Some(&denied)).is_none());
+
+        let os_error = io::Error::from_raw_os_error(12345);
+        let changed = issues.update(IoStage::Send, Some(&os_error)).unwrap();
+        assert_eq!(changed[0].os_code, Some(12345));
+        assert!(issues.update(IoStage::Send, Some(&os_error)).is_none());
+        let changed_code = io::Error::from_raw_os_error(12346);
+        assert_eq!(
+            issues.update(IoStage::Send, Some(&changed_code)).unwrap()[0].os_code,
+            Some(12346)
+        );
+        let both = issues.update(IoStage::Receive, Some(&denied)).unwrap();
+        assert_eq!(both.len(), 2);
+        // Receiving a packet cannot clear a simultaneous send failure.
+        assert_eq!(
+            issues.update(IoStage::Receive, None),
+            Some(vec![both[0].clone()])
+        );
+        assert_eq!(issues.update(IoStage::Send, None), Some(vec![]));
+        assert!(issues.update(IoStage::Send, None).is_none());
+    }
 
     fn info(fingerprint: &str) -> Info {
         Info {

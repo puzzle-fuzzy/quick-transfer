@@ -73,3 +73,9 @@ bun web/e2e/production-smoke.ts
 当前及历史均无 Actions 工作流，没有需要迁移的现有 workflow，也未创建占位工作流或 `prod` 分支。后续工作流仅允许在 `prod` 且由 push 到 `prod` 触发，`main` 不保留工作流，具体协作规则见 `development-guide.md`。
 
 当前快传继续免登录，未接入共享认证；以后出现账户需求时，以独立 `auth-service` 接入约定和实际验证为准，各项目保留自身数据权限，不向所有子域共享 Cookie、令牌或房间密钥。后续桌面端统一使用 Tauri 2，并须完成真实生产包的一键升级及按支持平台验证；当前没有桌面工程或更新产物。
+
+## 桌面更新静态路径（2026-12-14）
+
+已为本项目HTTPS vhost增加`/desktop/`只读静态目录`/opt/quick-transfer/desktop/`，保留原网页及WebSocket代理；变更前备份为`/opt/quick-transfer/nginx-before-desktop-20261214T030738Z.conf`，nginx -t及reload通过，网页health仍ok、Rust服务保持active。网页生产版本仍为0.1.1/53780fceae5d，未因桌面发布重启或替换。
+
+Mac arm64 0.2.1测试App、DMG和受版本绑定的Minisign升级包已实际生成并提供到正式域名；从本机已安装0.2.0一键升级0.2.1通过。该包无Developer ID/公证，不等于正式系统签名；自动发现和各平台真实设备结果见[桌面验证](desktop-verification.md)，构建与发布见[桌面发布](desktop-release.md)。

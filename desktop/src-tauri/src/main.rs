@@ -50,6 +50,9 @@ fn main() {
             bridge::check_desktop_update,
             bridge::install_desktop_update,
             bridge::desktop_update_state,
+            bridge::desktop_platform,
+            bridge::retry_local_network,
+            bridge::open_local_network_settings,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

@@ -27,11 +27,32 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Install locked frontend dependencies
         run: bun install --frozen-lockfile
+      - name: Restore Rust build cache
+        id: rust-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            desktop/src-tauri/target
+          key: quick-transfer-windows-rust-1.100.0-${{ hashFiles('Cargo.lock', 'desktop/src-tauri/Cargo.lock') }}
+          restore-keys: quick-transfer-windows-rust-1.100.0-
       - name: Build COM integration and signed NSIS updater package
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: ./desktop/scripts/build-windows.ps1 -Architecture x64 -SkipInstall -RequireSigning
+      - name: Save Rust build cache
+        if: always() && steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            desktop/src-tauri/target
+          key: quick-transfer-windows-rust-1.100.0-${{ hashFiles('Cargo.lock', 'desktop/src-tauri/Cargo.lock') }}
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: quick-transfer-windows-x64-${{ github.sha }}
