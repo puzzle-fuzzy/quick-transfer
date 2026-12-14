@@ -68,14 +68,20 @@ HRESULT Selection(IShellItemArray* items, std::vector<std::wstring>& paths) {
   for (DWORD index = 0; index < count; ++index) {
     IShellItem* item = nullptr;
     hr = items->GetItemAt(index, &item); if (FAILED(hr)) return hr;
-    SFGAOF flags = 0; hr = item->GetAttributes(SFGAO_FILESYSTEM | SFGAO_FOLDER, &flags);
+    SFGAOF flags = 0; hr = item->GetAttributes(SFGAO_FILESYSTEM, &flags);
     LPWSTR raw = nullptr;
-    if (SUCCEEDED(hr) && (flags & SFGAO_FILESYSTEM) && !(flags & SFGAO_FOLDER)) hr = item->GetDisplayName(SIGDN_FILESYSPATH, &raw);
+    if (SUCCEEDED(hr) && (flags & SFGAO_FILESYSTEM)) hr = item->GetDisplayName(SIGDN_FILESYSPATH, &raw);
     else hr = HRESULT_FROM_WIN32(ERROR_DIRECTORY);
     item->Release(); CoMemory memory(raw);
     if (FAILED(hr)) return hr;
+    if (!raw) return E_UNEXPECTED;
     const std::wstring path(raw);
     if (path.empty() || path.size() > 32768) return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+    // ZIP files are Shell folders as well as streams. Only a real filesystem
+    // directory is excluded; namespace-container flags do not identify one.
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) return Error();
+    if (attributes & FILE_ATTRIBUTE_DIRECTORY) return HRESULT_FROM_WIN32(ERROR_DIRECTORY);
     paths.push_back(path);
   }
   return S_OK;
