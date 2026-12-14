@@ -1,5 +1,4 @@
-# This is an example, deliberately NOT .yml/.yaml and not in .github/workflows.
-# Adopt only on prod; main must not retain a workflow YAML.
+# Maintained only on prod; main must not retain a workflow YAML.
 name: Windows desktop package
 on: { push: { branches: [prod] } }
 permissions:
@@ -21,9 +20,9 @@ jobs:
       - uses: oven-sh/setup-bun@v2.2.0
         with:
           bun-version: 1.4.5
-      - name: Parse Windows build and installation scripts
+      - name: Parse Windows build and native verification scripts
         run: |
-          foreach ($script in @('desktop/scripts/build-windows.ps1', 'desktop/scripts/test-windows-install.ps1', 'desktop/integration/windows/build.ps1')) {
+          foreach ($script in @('desktop/scripts/build-windows.ps1', 'desktop/scripts/test-windows-install.ps1', 'desktop/scripts/test-windows-shell.ps1', 'desktop/scripts/test-windows-update.ps1', 'desktop/integration/windows/build.ps1')) {
             $scriptTokens = $null
             $scriptErrors = $null
             [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script).Path, [ref]$scriptTokens, [ref]$scriptErrors) | Out-Null
@@ -50,7 +49,7 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: ./desktop/scripts/build-windows.ps1 -Architecture x64 -SkipInstall -RequireSigning -TestInstall
+        run: ./desktop/scripts/build-windows.ps1 -Architecture x64 -SkipInstall -RequireSigning -TestInstall -TestShell -TestUpdate
       - name: Save Rust build cache
         if: always() && steps.rust-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6.1.0
@@ -69,6 +68,25 @@ jobs:
           path: desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/install-verification.json
           if-no-files-found: ignore
           retention-days: 14
+      - name: Upload Explorer verification
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: quick-transfer-windows-shell-${{ github.sha }}
+          path: desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/shell-verification.json
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Upload real historical upgrade verification
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: quick-transfer-windows-update-${{ github.sha }}
+          path: |
+            desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/update-verification.json
+            desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/windows-update-before.png
+            desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/windows-update-after.png
+          if-no-files-found: ignore
+          retention-days: 14
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: quick-transfer-windows-x64-${{ github.sha }}
@@ -77,6 +95,8 @@ jobs:
             desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.sig
             desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/build-manifest.json
             desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/install-verification.json
+            desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/shell-verification.json
+            desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/update-verification.json
             desktop/integration/windows/dist/x64/*.dll
           if-no-files-found: error
           retention-days: 14
